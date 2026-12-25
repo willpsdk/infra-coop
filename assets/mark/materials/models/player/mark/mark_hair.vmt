@@ -1,0 +1,8 @@
+"VertexLitGeneric"
+{
+	"$basetexture" "models/player/mark/mark_hair"
+	"$alphatest" "1"
+	"$alphatestreference" "0.35"
+	"$allowalphatocoverage" "1"
+	"$nocull" "1"
+}

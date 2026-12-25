@@ -1,0 +1,6 @@
+[build]
+target = "i686-pc-windows-msvc"
+
+# Players should not need Microsoft's runtime installed for the plugin.
+[target.i686-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

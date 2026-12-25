@@ -1,0 +1,5 @@
+* text=auto
+*.cmd text eol=crlf
+*.res -text
+*.vdf -text
+*.nut -text

@@ -1,0 +1,12 @@
+# Build output
+/native/target/
+/dist/
+__pycache__/
+*.pyc
+
+# Private, see settings.example.txt
+/assets/epic/settings.txt
+
+# Epic's own files, see "Build from source" in README.md
+/assets/epic/EOSSDK-Win32-Shipping.dll
+/assets/epic/ThirdPartySoftwareNotice.txt

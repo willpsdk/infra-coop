@@ -1,0 +1,12 @@
+[package]
+name = "infra_mp"
+version = "0.1.6"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[profile.release]
+panic = "abort"
+strip = "debuginfo"

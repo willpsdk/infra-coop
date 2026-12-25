@@ -1,0 +1,5 @@
+"VertexLitGeneric"
+{
+	"$basetexture" "models/characters/player_body_d"
+	"$bumpmap" "models/characters/player_body_n"
+}

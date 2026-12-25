@@ -1,0 +1,5 @@
+"VertexLitGeneric"
+{
+	"$basetexture" "models/characters/eyeball2_brown_l"
+	"$halflambert" "1"
+}

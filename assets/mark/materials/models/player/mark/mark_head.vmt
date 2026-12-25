@@ -1,0 +1,13 @@
+"VertexLitGeneric"
+{
+	"$basetexture" "models/player/mark/mark_head"
+	"$bumpmap" "models/player/mark/mark_head_n"
+
+	"$phong" "1"
+	"$phongboost" "0.6"
+	"$phongexponent" "2"
+	"$phongalbedotint" "1"
+	"$phongfresnelranges" "[.3 .3 .3]"
+	"$ambientocclusion" "1"
+	"$lightwarptexture" "models/characters/player_wrp"
+}

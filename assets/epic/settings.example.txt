@@ -1,0 +1,13 @@
+# Copy this file to settings.txt and fill it in there. Git ignores that one.
+#
+# Epic Online Services, used after the console command mp_net_epic.
+# These values belong to the product "infra-coop" on dev.epicgames.com.
+# Both players need the same file.
+ProductId = fcd79e9db45f447b828640a2e21edc85
+SandboxId = 580d03502b5e4c159403a402b066a5b5
+DeploymentId = a8486b72d6734b0585f94238d44758f5
+ClientId = xyza7891Y69sZkwyOjEg4V3RzXaH6GU1
+
+# Paste the client secret after the equals sign. It is on dev.epicgames.com,
+# in Product Settings, SDK Download & Credentials, next to the client "infra-coop".
+ClientSecret =
