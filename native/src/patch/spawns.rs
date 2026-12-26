@@ -1,6 +1,7 @@
 //! `info_player_start_1` to `info_player_start_4`: a map's own place for each
 //! player. The game knows none of them, so they are read from the map file.
 
+use super::{button, signal};
 use crate::console::log;
 use crate::patch::player::Vector;
 use crate::patch::player::{HOST, PLAYERS};
@@ -79,8 +80,10 @@ pub(crate) fn begin(map: &str) {
                 entities(&game.join(folder).join("maps").join(format!("{map}.bsp")))
             })
         })
-        .map(|text| parse(&text))
         .unwrap_or_default();
+    signal::begin(&found);
+    button::begin(&found);
+    let found = parse(&found);
     let count = found.iter().flatten().count();
     if count > 0 {
         log(&format!("spawns: {count} co-op start(s) in this map"));

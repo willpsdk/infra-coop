@@ -12,7 +12,7 @@ use super::rooms::{Echo, Rooms, Route, Speaker, UNIT, Way};
 use super::stream::Stream;
 use super::tail::{BLOCK, Spinner};
 use super::trace::{Crossing, Scene, along, length, less};
-use super::wireless::{Button, Carrier, Link, Receiver, Sender, WORST};
+use super::wireless::{Button, Carrier, FREE, Link, Receiver, Sender, WORST};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -20,6 +20,7 @@ use std::time::Duration;
 
 pub(crate) const PLAYERS: usize = 4;
 const OWN_RADIO: u32 = 100;
+const EASE: f32 = 0.035;
 
 /// Where somebody's walkie-talkie is.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -31,6 +32,27 @@ pub(crate) enum Radio {
     Left,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Signal {
+    #[default]
+    Clear,
+    Light,
+    Weak,
+    Barely,
+}
+
+impl Signal {
+    pub const ALL: [Self; 4] = [Self::Clear, Self::Light, Self::Weak, Self::Barely];
+
+    fn most(self) -> f32 {
+        [FREE, 13.0, 7.0, 4.0][self as usize]
+    }
+
+    fn sway(self) -> f32 {
+        [0.0, 1.5, 2.5, 2.5][self as usize]
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Person {
     pub mouth: Vec3,
@@ -38,6 +60,7 @@ pub(crate) struct Person {
     pub radio: Radio,
     // Whether the button of the radio is down.
     pub pressed: bool,
+    pub signal: Signal,
 }
 
 /// How things are, as the game said last.
@@ -123,6 +146,8 @@ pub(crate) struct Stage {
     near: Place,
     places: [Place; PLAYERS + 1],
     reaches: [[Reach; PLAYERS]; PLAYERS],
+    signals: [(f32, f32); PLAYERS],
+    blocks: u32,
 }
 
 impl Stage {
@@ -140,6 +165,8 @@ impl Stage {
             },
             places: Default::default(),
             reaches: [[(0.0, 0.0); PLAYERS]; PLAYERS],
+            signals: [(FREE, 0.0); PLAYERS],
+            blocks: 0,
         }
     }
 
@@ -194,6 +221,12 @@ impl Stage {
         pressed: [bool; PLAYERS],
     ) -> [[f32; BLOCK]; PLAYERS] {
         let people = &moment.people;
+        self.blocks = self.blocks.wrapping_add(1);
+        for ((most, sway), person) in self.signals.iter_mut().zip(people) {
+            let signal = person.map_or(Signal::Clear, |person| person.signal);
+            *most += (signal.most() - *most) * EASE;
+            *sway += (signal.sway() - *sway) * EASE;
+        }
         let carriers: [Option<Carrier>; PLAYERS] = std::array::from_fn(|i| {
             let mut spoken = [0.0; BLOCK];
             // Whoever stands next to somebody else hears themselves out of that
@@ -233,7 +266,14 @@ impl Stage {
                 {
                     let (strength, open) = self.reaches[i][k];
                     let [from, to] = [other, &person].map(|one| one.mouth.map(|x| x * UNIT));
-                    let link = Link::new((i * PLAYERS + k) as u32, strength, open, from, to);
+                    let (most, sway) = if self.signals[i].0 < self.signals[k].0 {
+                        self.signals[i]
+                    } else {
+                        self.signals[k]
+                    };
+                    let most = most + sway * swaying(self.blocks, i + k);
+                    let pair = (i * PLAYERS + k) as u32;
+                    let link = Link::new(pair, strength, open, most, from, to);
                     heard.push((k as u32, carrier, link));
                 }
             }
@@ -450,6 +490,12 @@ impl Surveyor {
     }
 }
 
+fn swaying(blocks: u32, pair: usize) -> f32 {
+    let at = blocks as f32 * BLOCK as f32 / RATE as f32 + pair as f32 * 7.3;
+    let wave = |hertz: f32| (2.0 * std::f32::consts::PI * hertz * at).sin();
+    (wave(0.37) + wave(1.13) + wave(2.9)) / 3.0
+}
+
 // How much one echo is unlike another one, as a part of its energy.
 fn differ(a: &Echo, b: &Echo) -> f32 {
     let (mut off, mut all) = (0.0, 1e-12);
@@ -486,6 +532,7 @@ mod tests {
             facing: [1.0, 0.0, 0.0],
             radio: Radio::Right,
             pressed: false,
+            signal: Signal::Clear,
         })
     }
 

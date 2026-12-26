@@ -3,7 +3,7 @@
 
 use super::super::badge::Card;
 use super::super::player::PLAYERS;
-use crate::talk::stage::Radio;
+use crate::talk::stage::{Radio, Signal};
 use crate::talk::stream::Piece;
 
 // What the engine's own chat sends never begins like this.
@@ -39,6 +39,7 @@ pub(super) struct Someone {
     pub pressed: bool,
     // They look at something from somewhere else, such as a scene.
     pub away: bool,
+    pub signal: Signal,
     pub who: Who,
 }
 
@@ -128,7 +129,8 @@ impl Message {
                     };
                     let flags = u8::from(one.pressed) << 3
                         | u8::from(one.away) << 4
-                        | u8::from(one.who.epic) << 5;
+                        | u8::from(one.who.epic) << 5
+                        | (one.signal as u8) << 6;
                     out.push(1 | radio << 1 | flags);
                     for x in one.eyes.iter().chain(&one.angles) {
                         out.extend(x.to_le_bytes());
@@ -187,6 +189,7 @@ impl Message {
                         },
                         pressed: flags & 8 != 0,
                         away: flags & 16 != 0,
+                        signal: Signal::ALL[usize::from(flags >> 6)],
                         who: Who {
                             id: u64::from_le_bytes(reader.take()?),
                             epic: flags & 32 != 0,
@@ -239,6 +242,7 @@ mod tests {
             radio: Radio::Left,
             pressed: true,
             away: false,
+            signal: Signal::Barely,
             who: Who {
                 id: 0x0110_0001_1234_5678,
                 epic: true,
@@ -247,6 +251,7 @@ mod tests {
         let other = Someone {
             radio: Radio::Pocket,
             away: true,
+            signal: Signal::Light,
             ..Someone::default()
         };
         let voice = |sound, pressed, last| Message::Voice {

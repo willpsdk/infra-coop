@@ -3,7 +3,7 @@
 //! `crate::talk` turns that into what each player hears.
 
 use super::player::{self, HOST, PLAYERS};
-use super::{Edit, badge, cameras, client_base, entities, passenger, radio, ride};
+use super::{Edit, badge, cameras, client_base, entities, passenger, radio, ride, signal};
 use crate::command::{method, number};
 use crate::talk::crew::{Crew, Level};
 use crate::talk::mixer::View;
@@ -393,6 +393,7 @@ impl Talk {
                 facing,
                 radio: one.radio,
                 pressed: self.presses(i, one),
+                signal: one.signal,
             });
         }
         let moment = Moment {
@@ -626,6 +627,7 @@ unsafe fn someone(slot: usize, player: Ptr) -> Someone {
             radio,
             pressed,
             away: !aboard && !cameras::own_eyes(player),
+            signal: signal::of(slot),
             who: lock(&IDS)[slot - 1],
         }
     }

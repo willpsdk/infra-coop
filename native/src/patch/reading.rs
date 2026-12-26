@@ -41,7 +41,7 @@ type SetDocument = unsafe extern "thiscall" fn(Ptr, Ptr);
 // variant_t, passed by value.
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct Variant([u32; 5]);
+pub(super) struct Variant(pub [u32; 5]);
 // FIELD_STRING
 const STRING: u32 = 2;
 // CBaseEntity::AcceptInput

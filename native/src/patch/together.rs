@@ -3,8 +3,8 @@
 //! co-op these triggers wait until all have gone through, and a lift that never
 //! comes back waits until all are in it.
 
-use super::Edit;
 use super::player::{self, HOST, PLAYERS, Vector};
+use super::{Edit, signal};
 use crate::{Ptr, command::method, console::log, session};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -226,7 +226,16 @@ pub(super) fn begin() {
 
 unsafe fn passes(trigger: Ptr, entity: Ptr, original: &AtomicUsize) -> bool {
     let stock: Passes = unsafe { std::mem::transmute(original.load(Ordering::Acquire)) };
-    unsafe { stock(trigger, entity) && (!session::coop_active() || all_there(trigger, entity)) }
+    unsafe {
+        if !stock(trigger, entity) {
+            return false;
+        }
+        if !session::coop_active() {
+            return true;
+        }
+        signal::touch(trigger, entity);
+        all_there(trigger, entity)
+    }
 }
 
 unsafe extern "thiscall" fn multiple_passes(trigger: Ptr, entity: Ptr) -> bool {

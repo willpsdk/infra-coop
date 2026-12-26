@@ -217,6 +217,7 @@ const ACT_WALK: i32 = 6;
 
 mod aboard;
 pub(crate) mod badge;
+mod button;
 mod calls;
 pub(crate) mod cameras;
 mod character;
@@ -241,6 +242,7 @@ pub(crate) mod restore;
 mod ride;
 pub(crate) mod saves;
 mod seat;
+mod signal;
 mod smooth;
 pub(crate) mod spawns;
 pub(crate) mod story;
@@ -606,6 +608,11 @@ const PATCHES: &[PatchSpec] = &[
         id: "bolt-cutters",
         module: SERVER,
         edits: cutters::EDITS,
+    },
+    PatchSpec {
+        id: "coop-button",
+        module: SERVER,
+        edits: button::EDITS,
     },
     PatchSpec {
         id: "coop-death-effects",

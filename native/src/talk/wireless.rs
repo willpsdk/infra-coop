@@ -137,8 +137,10 @@ pub(crate) struct Link {
     pub im: f32,
 }
 
+pub(crate) const FREE: f32 = 60.0;
+
 impl Link {
-    pub fn new(pair: u32, strength: f32, open: f32, from: Vec3, to: Vec3) -> Self {
+    pub fn new(pair: u32, strength: f32, open: f32, most: f32, from: Vec3, to: Vec3) -> Self {
         let mut random = Random::new(u64::from(pair) + 446);
         let straight = 0.35 + 0.6 * open.clamp(0.0, 1.0);
         let (mut re, mut im) = (straight.sqrt(), 0.0);
@@ -155,6 +157,7 @@ impl Link {
         let size = (re * re + im * im).sqrt().max(1e-3);
         let gain = 10f32.powf(strength / 20.0);
         let gain = gain.max(10f32.powf(WORST / 20.0) / size);
+        let gain = gain.min(10f32.powf(most / 20.0) / size);
         Self {
             re: re * gain,
             im: im * gain,
@@ -219,6 +222,11 @@ impl Receiver {
         if carriers.is_empty() {
             self.open = self.open.min(BURST);
         }
+        let rough = carriers
+            .iter()
+            .map(|(_, _, link)| link.re.hypot(link.im) / 10f32.powf(WORST / 20.0))
+            .reduce(f32::max)
+            .filter(|best| *best < 0.99);
         let mut re = [0.0; BLOCK];
         let mut im = [0.0; BLOCK];
         for (id, carrier, link) in carriers {
@@ -246,7 +254,7 @@ impl Receiver {
             let heard = (turned * RATE as f32 / (2.0 * PI * SWING)).clamp(-2.4, 2.4);
             let hiss = self.hiss.iter_mut().fold(heard, |x, filter| filter.next(x));
             self.noise += (hiss.abs() - self.noise) * 0.002;
-            if self.noise < 0.42 {
+            if rough.is_some() || self.noise < 0.42 {
                 self.hold = RATE * 17 / 100;
             } else {
                 self.hold = self.hold.saturating_sub(1);
@@ -254,7 +262,7 @@ impl Receiver {
             let goal = match (self.hold, carriers.is_empty()) {
                 (0, _) => 0.0,
                 (_, true) => BURST,
-                (_, false) => 1.0,
+                (_, false) => rough.unwrap_or(1.0),
             };
             self.open += (goal - self.open) * 0.02;
             self.low += (heard - self.low) * 0.038;
@@ -455,7 +463,7 @@ mod tests {
         let walk = |strength: f32, open: f32| {
             let all = (0..400).map(|i| {
                 let place = [i as f32 * 0.05, 2.0, 1.0];
-                let link = Link::new(3, strength, open, [0.0; 3], place);
+                let link = Link::new(3, strength, open, FREE, [0.0; 3], place);
                 10.0 * (link.re * link.re + link.im * link.im).log10()
             });
             let (sum, low, high) = all.fold((0.0, f32::INFINITY, f32::NEG_INFINITY), |sum, x| {

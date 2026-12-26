@@ -1,4 +1,4 @@
-use super::{Edit, aboard};
+use super::{Edit, aboard, button};
 use crate::patch::player;
 use crate::{Ptr, Text, console::log};
 use std::ffi::CStr;
@@ -50,6 +50,8 @@ const CUTTERS: &[Cutters] = &[
 const INFRA_USE: usize = 0x0028_D060;
 const BASE_USE: usize = 0x000B_6500;
 const DOOR_LOCKED: usize = 0x410;
+const USE_TOGGLE: i32 = 3;
+const USE_SLOT: usize = 0x194;
 const BUTTON_LOCKED: usize = 0x414;
 const GLOBAL_INDEX: usize = 0x0015_8530;
 const GLOBAL_ADD: usize = 0x0015_8A10;
@@ -159,12 +161,25 @@ unsafe fn pressed(button: Ptr, user: Ptr, lock: Option<usize>, press: impl FnOnc
 unsafe extern "thiscall" fn use_infra(this: Ptr, user: Ptr, caller: Ptr, kind: i32, value: f32) {
     let original: Use = unsafe { std::mem::transmute(INFRA_ORIGINAL.load(Ordering::Acquire)) };
     unsafe {
-        pressed(this, user, Some(DOOR_LOCKED), || {
-            aboard::pressed(this, user, DOOR_LOCKED, || {
-                original(this, user, caller, kind, value)
+        button::pressed(this, user, || {
+            pressed(this, user, Some(DOOR_LOCKED), || {
+                aboard::pressed(this, user, DOOR_LOCKED, || {
+                    original(this, user, caller, kind, value)
+                });
             });
         });
     }
+}
+
+pub(super) unsafe fn is_button(entity: Ptr) -> bool {
+    unsafe {
+        *(*entity.cast::<*const usize>()).byte_add(USE_SLOT) == use_infra as *const () as usize
+    }
+}
+
+pub(super) unsafe fn press(button: Ptr, user: Ptr) {
+    let original: Use = unsafe { std::mem::transmute(INFRA_ORIGINAL.load(Ordering::Acquire)) };
+    unsafe { original(button, user, user, USE_TOGGLE, 0.0) };
 }
 
 unsafe extern "thiscall" fn use_base(this: Ptr, user: Ptr, caller: Ptr, kind: i32, value: f32) {

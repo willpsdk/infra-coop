@@ -3,7 +3,7 @@
 //! assumes that nobody stays behind on the other side.
 
 use super::player::{self, HOST};
-use super::{Edit, cameras, held, lost, reading, ride, seat, together};
+use super::{Edit, button, cameras, held, lost, reading, ride, seat, signal, together};
 use crate::{Ptr, Text, console::log, session};
 use std::ffi::CStr;
 use std::sync::Mutex;
@@ -361,6 +361,7 @@ unsafe extern "thiscall" fn portal_toggle(this: Ptr, data: *mut Ptr) {
 }
 
 pub(crate) fn frame() {
+    unsafe { button::frame() };
     if !session::coop_active() {
         return;
     }
@@ -373,6 +374,7 @@ pub(crate) fn frame() {
     }
     unsafe { ride::frame(host) };
     unsafe { together::frame() };
+    unsafe { signal::frame() };
     for player in everyone() {
         unsafe { upgrade_light(player) };
     }

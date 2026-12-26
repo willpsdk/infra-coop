@@ -8,3 +8,81 @@
 @PointClass base(PlayerClass, Angles) color(60 200 90) studio("models/editor/playerstart.mdl") = info_player_start_3 : "Co-op: where player 3 appears and respawns" []
 
 @PointClass base(PlayerClass, Angles) color(200 80 220) studio("models/editor/playerstart.mdl") = info_player_start_4 : "Co-op: where player 4 appears and respawns" []
+
+// How well the walkie-talkies work inside a trigger. It needs the co-op mod; without
+// it the map plays as usual.
+
+@PointClass iconsprite("editor/infra_phone_signal.vmt") = infra_coop_radio_signal : "Co-op: how strong the walkie-talkies' signal is for players inside a trigger_multiple. The weaker of the two players counts, and where triggers overlap the worst one does."
+[
+	trigger(target_destination) : "Trigger" : "" : "Name of a trigger_multiple. It has to react to players (the Clients flag) and must not be 'Only Once' (wait -1). While the trigger is disabled the signal is normal."
+	strength(choices) : "Signal strength" : 2 : "How well the radio works in there." =
+	[
+		1 : "1 - Clear"
+		2 : "2 - Light static"
+		3 : "3 - Weak, words get lost"
+		4 : "4 - Barely anything but static"
+	]
+	phone(target_destination) : "Also set phone bars" : "" : "Optional name of an infra_phone_signal. It drops to 3, 2 or 1 bars while anyone is inside and goes back to 5 once all have left. The phone's bars are the same for all players."
+]
+
+// The co-op button: a copy of infra_button with the same settings, plus rules for
+// playing with others. Until the rules are met it acts locked and fires OnLockedUse.
+// Once they are, it fires OnPressed.
+
+@SolidClass base(Door, Origin) = infra_coop_button : "Co-op: a player-useable button with the same settings as infra_button, plus rules for co-op play. Until the rules are met it acts locked and fires OnLockedUse."
+[
+	spawnflags(flags) =
+	[
+		1 : "Starts Open - OBSOLETE, use 'Spawn Position' key instead" : 0
+		4 : "Non-solid to Player" : 0
+		8: "Passable" : 0
+		32: "Toggle" : 0
+		256: "Use Opens" : 1
+		512: "NPCs Can't" : 0
+		1024: "Touch Opens" : 0
+		2048: "Starts Locked" : 0
+		4096: "Silent" : 0
+		16384: "Can be held down": 0
+	]
+
+	movedir(angle) : "Move Direction (Pitch Yaw Roll)" : "0 0 0" : "The direction the door will move, when it opens."
+
+	input Press(void) : "Presses it as if it was pressed by a player."
+
+	output OnStartPressing(void) : "Fired when the player starts pressing the button."
+	output OnStopPressing(void) : "Fired when the player stops pressing the button."
+	output OnPressed(void) : "Fired when pressed."
+	output OnDamaged(void) : "Fired when damaged."
+
+	rule(choices) : "Co-op rule" : 0 : "What has to happen before the button works." =
+	[
+		0 : "Hold together"
+		1 : "Press together"
+		2 : "Everyone nearby"
+		3 : "One player only"
+	]
+	other(target_destination) : "Linked button" : "" : "Hold and press together: name of another infra_coop_button that belongs to this one. Different players use the two; both fire OnPressed."
+	hold(float) : "Hold time" : "5" : "Hold together: for how many seconds all have to hold their buttons. Letting go too early starts it over. For OnStopPressing the buttons need Can be held down."
+	pressdelay(float) : "Press delay" : "0" : "How many seconds a press lasts, counted from the moment it is pressed, even if the player lets go. With Hold together it keeps counting as held for that long. 0 means it only lasts while the use key is down."
+	needed(choices) : "Players needed" : 0 : "Hold and press together: how many players it takes." =
+	[
+		0 : "Everyone in the game"
+		2 : "2 players"
+		3 : "3 players"
+		4 : "4 players"
+	]
+	window(float) : "Time window" : "1.0" : "Press together: how many seconds may lie between the presses."
+	radius(float) : "Radius" : "256" : "Everyone nearby: how close to the button all players have to be."
+	player(choices) : "Player" : 1 : "One player only: who can use it." =
+	[
+		1 : "Player 1, the host"
+		2 : "Player 2"
+		3 : "Player 3"
+		4 : "Player 4"
+	]
+	alone(choices) : "With too few players" : 1 : "What happens when fewer players are in the game than the rule needs, also in single player." =
+	[
+		1 : "Those who are there are enough"
+		0 : "Stays locked"
+	]
+]
