@@ -159,14 +159,66 @@
 		"noshortcutsyntax"		"1"
 	}
 
+	"player_3_background"
+	{
+		"ControlName"			"Panel"
+		"xpos"					"50"
+		"ypos"					"350"
+		"zpos"					"-2"
+		"wide"					"390"
+		"tall"					"44"
+		"paintBackground"		"1"
+		"bgColor_override"		"25 25 25 255"
+	}
+
+	"player_3"
+	{
+		"ControlName"			"Label"
+		"xpos"					"66"
+		"ypos"					"350"
+		"zpos"					"-1"
+		"wide"					"358"
+		"tall"					"44"
+		"textAlignment"			"west"
+		"font"					"MenuLarge"
+		"labelText"				""
+		"noshortcutsyntax"		"1"
+	}
+
+	"player_4_background"
+	{
+		"ControlName"			"Panel"
+		"xpos"					"50"
+		"ypos"					"398"
+		"zpos"					"-2"
+		"wide"					"390"
+		"tall"					"44"
+		"paintBackground"		"1"
+		"bgColor_override"		"25 25 25 255"
+	}
+
+	"player_4"
+	{
+		"ControlName"			"Label"
+		"xpos"					"66"
+		"ypos"					"398"
+		"zpos"					"-1"
+		"wide"					"358"
+		"tall"					"44"
+		"textAlignment"			"west"
+		"font"					"MenuLarge"
+		"labelText"				""
+		"noshortcutsyntax"		"1"
+	}
+
 	"status"
 	{
 		"ControlName"			"Label"
-		"xpos"					"50"
-		"ypos"					"372"
+		"xpos"					"500"
+		"ypos"					"356"
 		"zpos"					"-1"
-		"wide"					"790"
-		"tall"					"80"
+		"wide"					"340"
+		"tall"					"110"
 		"textAlignment"			"north-west"
 		"font"					"MenuLarge"
 		"labelText"				""

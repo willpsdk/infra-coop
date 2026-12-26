@@ -1,9 +1,9 @@
-//! Phone calls and radio talks reach both players. The game plays a call from the player
+//! Phone calls and radio talks reach all players. The game plays a call from the player
 //! who triggered it, so the partner only heard it when standing close enough.
 //! Here each player gets a call of their own, as if they were holding the phone.
 
 use super::Edit;
-use super::player::{self, GUEST, HOST};
+use super::player;
 use crate::{Ptr, Text, session::coop_active};
 use std::ffi::CStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -60,18 +60,14 @@ unsafe extern "thiscall" fn speak(this: Ptr, scene: Ptr, actor: Ptr, event: Ptr,
     let original: Speak = unsafe { std::mem::transmute(SPEAK_ORIGINAL.load(Ordering::Acquire)) };
     let file = unsafe { *this.byte_add(SCENE_FILE).cast::<Text>() };
     // A radio's voice is spoken by the player entity, a tape recorder's is not.
-    let from_player = [HOST, GUEST]
-        .into_iter()
-        .any(|slot| unsafe { player::connected(slot) } == Some(actor));
+    let from_player = unsafe { player::everyone() }.any(|(_, player)| player == actor);
     let call = !file.is_null() && is_call(unsafe { CStr::from_ptr(file) }.to_bytes(), from_player);
     if !call || actor.is_null() || !coop_active() {
         return unsafe { original(this, scene, actor, event, level) };
     }
-    for slot in [HOST, GUEST] {
-        if let Some(player) = unsafe { player::connected(slot) } {
-            LISTENER.store(slot, Ordering::Release);
-            unsafe { original(this, scene, player, event, level) };
-        }
+    for (slot, player) in unsafe { player::everyone() } {
+        LISTENER.store(slot, Ordering::Release);
+        unsafe { original(this, scene, player, event, level) };
     }
     LISTENER.store(0, Ordering::Release);
 }
@@ -125,9 +121,9 @@ mod tests {
     #[test]
     fn a_line_goes_to_its_listener_only() {
         let mut players = [u32::MAX; 2];
-        LISTENER.store(GUEST, Ordering::Release);
+        LISTENER.store(4, Ordering::Release);
         unsafe { recipients(std::ptr::null_mut(), true, &[0.0; 3], &mut players) };
         LISTENER.store(0, Ordering::Release);
-        assert_eq!(players, [2, 0]);
+        assert_eq!(players, [8, 0]);
     }
 }

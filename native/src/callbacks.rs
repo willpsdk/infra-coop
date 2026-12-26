@@ -1,8 +1,11 @@
 use crate::console::{log, module_loaded};
+use crate::patch::{computer, player, radio};
 use crate::session::{SESSION, Session};
 use crate::{CStr, Factory, Ptr, Text, c_char, ptr};
 
 const CONTINUE: i32 = 0;
+// The command is dealt with, so nobody else needs to see it.
+const STOP: i32 = 2;
 
 fn update(f: impl FnOnce(&mut Session) -> Option<String>) {
     let message = SESSION
@@ -71,6 +74,7 @@ pub unsafe extern "thiscall" fn load(
     log(&banner);
     let patch_report = crate::patch::apply_all();
     update(|s| Some(s.stamp(&patch_report)));
+    crate::patch::badge::prepare();
     let (applied, missing) = crate::command::apply_convars();
     update(|s| Some(s.stamp(&format!("convars: set={applied} missing={missing}"))));
     crate::patch::restore::retry::watch();
@@ -78,6 +82,8 @@ pub unsafe extern "thiscall" fn load(
 }
 
 pub extern "thiscall" fn unload(_: Ptr) {
+    crate::patch::talk::stop();
+    crate::patch::badge::stop();
     crate::room::leave();
     crate::online::stop();
     crate::patch::restore::retry::stop();
@@ -100,11 +106,13 @@ pub unsafe extern "thiscall" fn level_init(_: Ptr, map: Text) {
         let restored = crate::checkpoint::level_init();
         crate::patch::team::begin(restored);
         crate::patch::held::begin();
+        radio::begin();
         crate::patch::reading::begin();
         crate::patch::cameras::begin();
         crate::patch::story::begin();
         let (applied, missing) = crate::command::apply_convars();
         let name = unsafe { text(map) };
+        crate::patch::spawns::begin(&name);
         update(|s| {
             s.level(name);
             let status = s.status();
@@ -118,9 +126,10 @@ pub unsafe extern "thiscall" fn level_init(_: Ptr, map: Text) {
 
 pub extern "thiscall" fn server_activate(_: Ptr, _: Ptr, edicts: i32, max: i32) {
     crate::patch::restore::activate(max);
-    crate::checkpoint::allow(max == 2);
-    crate::patch::wait::begin(max == 2);
-    crate::room::map_started(max == 2);
+    let coop = crate::session::is_coop(max);
+    crate::checkpoint::allow(coop);
+    crate::patch::wait::begin(coop);
+    crate::room::map_started(coop);
     update(|s| {
         s.capacity = max;
         s.reset_frame_probe();
@@ -189,8 +198,26 @@ pub extern "C" fn status(_: Ptr) {
     });
 }
 
-pub extern "thiscall" fn client_command(_: Ptr, _: Ptr, _: Ptr) -> i32 {
-    CONTINUE
+pub extern "thiscall" fn client_command(_: Ptr, entity: Ptr, args: Ptr) -> i32 {
+    let Some(command) = (unsafe { crate::checkpoint::argument(args, 0) }) else {
+        return CONTINUE;
+    };
+    let is = |name: &CStr| command.as_bytes() == name.to_bytes();
+    if !is(radio::COMMAND) && !is(computer::COMMAND) {
+        return CONTINUE;
+    }
+    unsafe {
+        let slot = player::slot_of(entity);
+        if slot == 0 {
+            return STOP;
+        }
+        if is(radio::COMMAND) {
+            radio::press(slot);
+        } else if let Some(name) = crate::checkpoint::argument(args, 1) {
+            computer::press(slot, &name);
+        }
+    }
+    STOP
 }
 
 pub extern "thiscall" fn pause(_: Ptr) {
@@ -238,6 +265,7 @@ pub extern "thiscall" fn query_finished(_: Ptr, _: i32, _: Ptr, _: i32, _: Text,
 pub extern "thiscall" fn game_frame(_: Ptr, simulating: bool) {
     update(|s| s.note_frame(simulating));
     crate::patch::wait::frame();
+    crate::patch::talk::tell();
     if simulating {
         crate::patch::team::frame();
         crate::patch::held::frame();

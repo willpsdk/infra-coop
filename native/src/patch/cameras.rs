@@ -1,8 +1,8 @@
-//! Story cameras for two. INFRA's camera takes over "the local player", which on
-//! a server is always the host. A cutscene has to be seen by both players, while
+//! Story cameras for several. INFRA's camera takes over "the local player", which on
+//! a server is always the host. A cutscene has to be seen by all players, while
 //! a computer, a safe or a crane should only take over whoever uses it.
 
-use super::player::{self, GUEST, HOST};
+use super::player::{self, HOST, PLAYERS};
 use super::{reading, team};
 use crate::{Ptr, Text, command::method, console::log, session};
 use std::ffi::CStr;
@@ -61,24 +61,26 @@ struct Watching {
     own: [u8; FROM_PLAYER],
 }
 
-static OWNERS: Mutex<[u32; 2]> = Mutex::new([NONE; 2]);
-static WATCHING: Mutex<Option<Watching>> = Mutex::new(None);
+static OWNERS: Mutex<[u32; PLAYERS]> = Mutex::new([NONE; PLAYERS]);
+static WATCHING: Mutex<[Option<Watching>; PLAYERS]> = Mutex::new([None; PLAYERS]);
 // Players whose bodies are out of sight for a cutscene.
-static UNSEEN: Mutex<[bool; 2]> = Mutex::new([false; 2]);
+static UNSEEN: Mutex<[bool; PLAYERS]> = Mutex::new([false; PLAYERS]);
 
 pub(crate) fn begin() {
     if let Ok(mut owners) = OWNERS.lock() {
-        *owners = [NONE; 2];
+        *owners = [NONE; PLAYERS];
     }
-    set_watching(None);
+    if let Ok(mut watching) = WATCHING.lock() {
+        *watching = [None; PLAYERS];
+    }
     if let Ok(mut unseen) = UNSEEN.lock() {
-        *unseen = [false; 2];
+        *unseen = [false; PLAYERS];
     }
 }
 
-fn set_watching(now: Option<Watching>) {
+fn set_watching(slot: usize, now: Option<Watching>) {
     if let Ok(mut watching) = WATCHING.lock() {
-        *watching = now;
+        watching[slot - 1] = now;
     }
 }
 
@@ -113,10 +115,9 @@ pub(super) unsafe fn owner(camera: Ptr) -> Option<Ptr> {
         return unsafe { player::connected(slot + 1) };
     }
     // One that a saved game brought back is whose view it is.
-    [HOST, GUEST]
-        .into_iter()
+    unsafe { player::everyone() }
         .filter(|_| unsafe { made_by_game(camera) })
-        .filter_map(|slot| unsafe { player::connected(slot) })
+        .map(|(_, player)| player)
         .find(|&player| unsafe { view(player) } == handle)
 }
 
@@ -127,8 +128,8 @@ pub(super) unsafe fn own(camera: Ptr, slot: usize) {
     }
 }
 
-// The partner may be busy with a camera of their own, which stays theirs.
-fn take(owners: &mut [u32; 2], slot: usize, handle: u32) {
+// The others may be busy with cameras of their own, which stay theirs.
+fn take(owners: &mut [u32; PLAYERS], slot: usize, handle: u32) {
     for (who, own) in owners.iter_mut().enumerate() {
         if who + 1 == slot {
             *own = handle;
@@ -164,7 +165,7 @@ fn is_beginning(input: Text) -> bool {
             })
 }
 
-// Someone begins to use a camera. False if their partner is looking through it.
+// Someone begins to use a camera. False if someone else is looking through it.
 pub(super) unsafe fn claim(camera: Ptr, input: Text, activator: Ptr) -> bool {
     if !is_beginning(input)
         || !is_personal(unsafe { player::name(camera) }) && !unsafe { made_by_game(camera) }
@@ -176,8 +177,7 @@ pub(super) unsafe fn claim(camera: Ptr, input: Text, activator: Ptr) -> bool {
         return true;
     }
     let handle = unsafe { player::handle(camera) };
-    let other = unsafe { player::connected(HOST + GUEST - slot) };
-    if other.is_some_and(|other| unsafe { view(other) } == handle) {
+    if unsafe { player::others(slot) }.any(|(_, other)| unsafe { view(other) } == handle) {
         return false;
     }
     unsafe { own(camera, slot) };
@@ -203,7 +203,7 @@ unsafe fn cutscene(base: usize, host: Ptr) -> Option<Ptr> {
 }
 
 // The guest looks through the camera as well. It keeps running for the host.
-unsafe fn join(base: usize, guest: Ptr, camera: Ptr, before: Option<Watching>) {
+unsafe fn join(base: usize, slot: usize, guest: Ptr, camera: Ptr, before: Option<Watching>) {
     let enable: Plain = unsafe { std::mem::transmute(base + ENABLE) };
     let state = unsafe { state(camera) };
     let hosts = unsafe { *state };
@@ -216,15 +216,13 @@ unsafe fn join(base: usize, guest: Ptr, camera: Ptr, before: Option<Watching>) {
         _ => own_part(unsafe { &*state }),
     };
     unsafe { *state = hosts };
-    set_watching(Some(Watching {
-        camera: unsafe { player::handle(camera) },
-        own,
-    }));
-    log("camera: the other player watches along");
+    let camera = unsafe { player::handle(camera) };
+    set_watching(slot, Some(Watching { camera, own }));
+    log(&format!("camera: player {slot} watches along"));
 }
 
-unsafe fn leave(base: usize, host: Ptr, guest: Ptr, watching: Watching) {
-    set_watching(None);
+unsafe fn leave(base: usize, host: Ptr, slot: usize, guest: Ptr, watching: Watching) {
+    set_watching(slot, None);
     let camera = unsafe { player::from_handle(watching.camera) };
     if let Some(camera) = camera
         && unsafe { view(guest) } == watching.camera
@@ -240,7 +238,7 @@ unsafe fn leave(base: usize, host: Ptr, guest: Ptr, watching: Watching) {
             unsafe { team::stand_beside(guest, host) };
         }
     }
-    log("camera: the other player is back");
+    log(&format!("camera: player {slot} is back"));
 }
 
 // Someone's camera was removed without being switched off. Their view goes back
@@ -271,12 +269,13 @@ unsafe fn in_vehicle(player: Ptr) -> bool {
     !unsafe { vehicle(player) }.is_null()
 }
 
-// A cutscene was made without a body in view. Two would stand in the picture.
-unsafe fn hide_bodies(base: usize, players: [Ptr; 2], hide: bool) {
+// A cutscene was made without a body in view. Theirs would stand in the picture.
+unsafe fn hide_bodies(base: usize, players: &[(usize, Ptr)], hide: bool) {
     let Ok(mut unseen) = UNSEEN.lock() else {
         return;
     };
-    for (player, unseen) in players.into_iter().zip(&mut *unseen) {
+    for &(slot, player) in players {
+        let unseen = &mut unseen[slot - 1];
         let effects = unsafe { player.byte_add(EFFECTS).cast::<i32>() };
         if hide && unsafe { *effects } & EF_NODRAW == 0 {
             let add: SetInt = unsafe { std::mem::transmute(base + ADD_EFFECTS) };
@@ -290,28 +289,34 @@ unsafe fn hide_bodies(base: usize, players: [Ptr; 2], hide: bool) {
     }
 }
 
-pub(super) unsafe fn frame(host: Ptr, guest: Ptr) {
+// Once a server frame, while the host is not alone.
+pub(super) unsafe fn frame(host: Ptr) {
     let Some(base) = player::server() else { return };
-    for player in [host, guest] {
+    let everyone: Vec<_> = unsafe { player::everyone() }.collect();
+    for &(_, player) in &everyone {
         unsafe { free(base, player) };
     }
     let scene = unsafe { cutscene(base, host) };
-    unsafe { hide_bodies(base, [host, guest], scene.is_some()) };
-    let watching = WATCHING.lock().ok().and_then(|watching| *watching);
+    unsafe { hide_bodies(base, &everyone, scene.is_some()) };
+    for (slot, guest) in everyone.into_iter().filter(|&(slot, _)| slot != HOST) {
+        unsafe { watch(base, host, slot, guest, scene) };
+    }
+}
+
+unsafe fn watch(base: usize, host: Ptr, slot: usize, guest: Ptr, scene: Option<Ptr>) {
+    let watching = WATCHING.lock().ok().and_then(|all| all[slot - 1]);
     match (scene, watching) {
         (Some(camera), _) => {
             let handle = unsafe { player::handle(camera) };
             if unsafe { view(guest) } != handle {
                 if unsafe { player::alive(guest) } {
-                    unsafe { join(base, guest, camera, watching) };
+                    unsafe { join(base, slot, guest, camera, watching) };
                 }
             } else if watching.is_none() {
-                // Both were in it when the game was saved.
+                // They were in it when the game was saved.
                 let own = own_part(unsafe { &*state(camera) });
-                set_watching(Some(Watching {
-                    camera: handle,
-                    own,
-                }));
+                let camera = handle;
+                set_watching(slot, Some(Watching { camera, own }));
             }
             let get: GetFov = unsafe { std::mem::transmute(base + GET_FOV) };
             let set: SetFov = unsafe { std::mem::transmute(base + SET_FOV) };
@@ -320,18 +325,15 @@ pub(super) unsafe fn frame(host: Ptr, guest: Ptr) {
                 unsafe { set(guest, camera, theirs, 0.0, 0, false) };
             }
         }
-        (None, Some(watching)) => unsafe { leave(base, host, guest, watching) },
+        (None, Some(watching)) => unsafe { leave(base, host, slot, guest, watching) },
         (None, None) => {}
     }
 }
 
 // Someone's view is taken over, so this is no moment for a checkpoint.
 pub(super) unsafe fn running() -> bool {
-    [HOST, GUEST]
-        .into_iter()
-        .filter_map(|slot| unsafe { player::connected(slot) })
-        .any(|p| !unsafe { own_eyes(p) })
-        && session::coop_active()
+    session::coop_active()
+        && unsafe { player::everyone() }.any(|(_, player)| !unsafe { own_eyes(player) })
 }
 
 #[cfg(test)]
@@ -339,13 +341,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn both_can_have_a_camera_of_their_own() {
-        let mut owners = [NONE; 2];
+    fn everyone_can_have_a_camera_of_their_own() {
+        let mut owners = [NONE; PLAYERS];
         take(&mut owners, 1, 7);
         take(&mut owners, 2, 8);
-        assert_eq!(owners, [7, 8]);
+        assert_eq!(owners, [7, 8, NONE, NONE]);
         take(&mut owners, 2, 7);
-        assert_eq!(owners, [NONE, 7]);
+        assert_eq!(owners, [NONE, 7, NONE, NONE]);
     }
 
     #[test]

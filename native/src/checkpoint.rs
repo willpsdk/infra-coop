@@ -1,4 +1,11 @@
-use crate::{Ptr, Text, command::method, console::log, patch, patch::saves, session::SESSION};
+use crate::{
+    Ptr, Text,
+    command::method,
+    console::log,
+    patch,
+    patch::saves,
+    session::{SESSION, is_coop},
+};
 use std::ffi::{CStr, CString};
 use std::ptr;
 use std::sync::Mutex;
@@ -56,7 +63,7 @@ pub(crate) fn remember(path: &CStr) {
     }
 }
 
-// The engine starts loading a save. Co-op saves open a game for two.
+// The engine starts loading a save. Co-op saves open a game for several.
 pub(crate) fn starts_loading(path: &CStr) -> bool {
     let coop = saves::coop();
     LOADING.store(coop, Ordering::Release);
@@ -70,12 +77,12 @@ pub(crate) fn failed_loading() {
     LOADING.store(false, Ordering::Release);
 }
 
-// Lets the game's own save and load commands through while two are playing.
-pub(crate) fn allow(two: bool) {
+// Lets the game's own save and load commands through in a co-op game.
+pub(crate) fn allow(coop: bool) {
     if let Some(base) = patch::engine_base() {
         let var = (base + OVERRIDE) as Ptr;
         let set: SetInt = unsafe { std::mem::transmute(method(var, 16)) };
-        unsafe { set(var, i32::from(two)) };
+        unsafe { set(var, i32::from(coop)) };
     }
 }
 
@@ -150,7 +157,7 @@ fn host_active(loading: bool) -> bool {
         session.as_ref().is_some_and(|s| match s.map.as_str() {
             "main_menu" => loading,
             "" => false,
-            _ => s.capacity == 2,
+            _ => is_coop(s.capacity),
         })
     })
 }

@@ -1,7 +1,7 @@
-//! A lift waits for both players. Whoever presses the button in one while their
-//! partner is not in it gets the click of a locked button, and it stays there.
+//! A lift waits for all players. Whoever presses the button in one while
+//! someone is not in it gets the click of a locked button, and it stays there.
 
-use super::player::{self, GUEST, HOST, Vector};
+use super::player::{self, Vector};
 use super::ride;
 use crate::{Ptr, console::log, session};
 use std::sync::Mutex;
@@ -103,12 +103,10 @@ unsafe fn must_wait(button: Ptr, activator: Ptr) -> bool {
     if slot == 0 || !is_listed(unsafe { player::map() }.to_bytes(), id) {
         return false;
     }
-    let partner = unsafe { player::connected(HOST + GUEST - slot) };
     // Nobody waits for the dead.
-    let Some(partner) = partner.filter(|&p| unsafe { player::alive(p) }) else {
-        return false;
-    };
-    if unsafe { is_aboard(button, partner) } {
+    let missing = unsafe { player::others(slot) }
+        .any(|(_, other)| unsafe { player::alive(other) && !is_aboard(button, other) });
+    if !missing {
         return false;
     }
     let button = unsafe { player::handle(button) };
@@ -116,9 +114,9 @@ unsafe fn must_wait(button: Ptr, activator: Ptr) -> bool {
         .lock()
         .is_ok_and(|mut refused| insists(&mut refused, button, Instant::now()));
     log(if insists {
-        "lift: leaves without the other player"
+        "lift: leaves without everyone"
     } else {
-        "lift: waits for the other player"
+        "lift: waits for everyone"
     });
     !insists
 }

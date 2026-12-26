@@ -1,3 +1,4 @@
+use crate::patch::player::PLAYERS;
 use std::collections::BTreeSet;
 use std::sync::Mutex;
 use std::time::Instant;
@@ -31,12 +32,17 @@ impl Default for Session {
 
 pub static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 
+// Whether a game with this many places is a co-op one.
+pub fn is_coop(places: i32) -> bool {
+    (2..=PLAYERS as i32).contains(&places)
+}
+
 // This process hosts a co-op map.
 pub fn coop_active() -> bool {
     SESSION.lock().is_ok_and(|session| {
         session
             .as_ref()
-            .is_some_and(|s| s.capacity == 2 && !s.map.is_empty() && s.map != "main_menu")
+            .is_some_and(|s| is_coop(s.capacity) && !s.map.is_empty() && s.map != "main_menu")
     })
 }
 
@@ -114,13 +120,13 @@ mod tests {
     fn reconnect_and_level_transition() {
         let mut s = Session::default();
         s.level("reserve".into());
-        s.capacity = 2;
+        s.capacity = 4;
         assert!(s.player(1, true));
         assert!(!s.player(1, true));
         assert!(s.player(2, true));
         assert!(s.player(2, false));
         assert!(s.player(2, true));
-        assert!(s.status().contains("players=2/2"));
+        assert!(s.status().contains("players=2/4"));
         s.level("tunnel".into());
         assert!(s.status().contains("map=tunnel players=0/0"));
     }

@@ -1,9 +1,10 @@
 //! Arm and finger poses for what the partner is holding. The camera and torch
 //! grips were fitted to the hands of the Mark model, the phone pose comes from an
-//! NPC animation. All are local rotations for the INFRA Bip001 skeleton
+//! NPC animation, and the fingers close round the radio until they touch it. All are local rotations for the INFRA Bip001 skeleton
 //! and belong with the prop offsets in `patch/held.rs`.
 
-use super::{Ptr, Quat, field};
+use super::{Memory, Ptr, Quat, field};
+use crate::talk::stage::Radio as Place;
 use std::ffi::CStr;
 use std::sync::Mutex;
 use std::time::Instant;
@@ -105,6 +106,70 @@ const PHONE: Pose = Pose {
     ],
 };
 
+// The radio in the right hand: before the chest, and at the mouth.
+#[rustfmt::skip]
+const RADIO: Pose = Pose {
+    arm: [[-0.1003, -0.3471, -0.3808, 0.8512], [0.4643, -0.4857, -0.5353, 0.5118], [0.5369, -0.0927, 0.3078, 0.7800]],
+    fingers: [
+        [-0.0068, 0.0995, 0.0720, 0.9924],
+        [0.0000, 0.0000, 0.2334, 0.9724],
+        [0.0000, 0.0000, 0.4462, 0.8949],
+        [0.0000, 0.0000, 0.4462, 0.8949],
+        [0.0611, 0.0538, 0.0019, 0.9967],
+        [0.0000, 0.0000, 0.5225, 0.8526],
+        [0.0000, 0.0000, 0.5075, 0.8616],
+        [0.0000, 0.0000, 0.5075, 0.8616],
+        [-0.0332, -0.0134, 0.0554, 0.9978],
+        [0.0000, 0.0000, 0.4772, 0.8788],
+        [0.0000, 0.0000, 0.4772, 0.8788],
+        [0.0000, 0.0000, 0.5736, 0.8192],
+        [-0.1126, -0.0704, 0.0243, 0.9908],
+        [0.0000, 0.0000, 0.3256, 0.9455],
+        [0.0000, 0.0000, 0.5000, 0.8660],
+        [0.0000, 0.0000, 0.4924, 0.8704],
+        [-0.5816, -0.5155, -0.4292, 0.4601],
+        [-0.0144, -0.3988, 0.4408, 0.8040],
+        [-0.0000, -0.0000, 0.1661, 0.9861],
+    ],
+};
+
+#[rustfmt::skip]
+const TALK: Pose = Pose {
+    arm: [[0.0605, -0.2686, -0.5952, 0.7549], [0.4035, -0.5770, -0.5819, 0.4069], [0.5943, 0.0486, 0.0705, 0.7997]],
+    fingers: [
+        [-0.0068, 0.0995, 0.0720, 0.9924],
+        [0.0000, 0.0000, 0.2334, 0.9724],
+        [0.0000, 0.0000, 0.4462, 0.8949],
+        [0.0000, 0.0000, 0.4462, 0.8949],
+        [0.0611, 0.0538, 0.0019, 0.9967],
+        [0.0000, 0.0000, 0.5225, 0.8526],
+        [0.0000, 0.0000, 0.5075, 0.8616],
+        [0.0000, 0.0000, 0.5075, 0.8616],
+        [-0.0332, -0.0134, 0.0554, 0.9978],
+        [0.0000, 0.0000, 0.4772, 0.8788],
+        [0.0000, 0.0000, 0.4772, 0.8788],
+        [0.0000, 0.0000, 0.5736, 0.8192],
+        [-0.1126, -0.0704, 0.0243, 0.9908],
+        [0.0000, 0.0000, 0.3256, 0.9455],
+        [0.0000, 0.0000, 0.5000, 0.8660],
+        [0.0000, 0.0000, 0.4924, 0.8704],
+        [-0.5816, -0.5155, -0.4292, 0.4601],
+        [-0.0144, -0.3988, 0.4408, 0.8040],
+        [-0.0000, -0.0000, 0.1661, 0.9861],
+    ],
+};
+
+impl Pose {
+    // For the other hand.
+    fn mirrored(&self) -> Pose {
+        let turn = |[x, y, z, w]: Quat| [-x, -y, z, w];
+        Pose {
+            arm: self.arm.map(turn),
+            fingers: self.fingers.map(turn),
+        }
+    }
+}
+
 struct Side {
     joints: usize,
     fingers: usize,
@@ -119,13 +184,15 @@ const RIGHT: Side = Side {
     fingers: 40,
 };
 
-fn targets(torch: bool, item: Item) -> [Option<Pose>; 2] {
+fn targets(torch: bool, item: Item, (place, talks): (Place, bool)) -> [Option<Pose>; 2] {
+    let radio = if talks { TALK } else { RADIO };
     let right = match item {
         Item::Camera => Some(CAMERA),
         Item::Phone => Some(PHONE),
-        Item::Nothing => None,
+        Item::Nothing => (place == Place::Right).then_some(radio),
     };
-    [torch.then_some(TORCH), right]
+    let left = (place == Place::Left).then(|| radio.mirrored());
+    [torch.then_some(TORCH).or(left), right]
 }
 
 fn nlerp(from: Quat, to: Quat, t: f32) -> Quat {
@@ -175,12 +242,11 @@ impl Arm {
 }
 
 struct Arms {
-    player: usize,
     arms: [Arm; 2],
     updated: Instant,
 }
 
-static ARMS: Mutex<Option<Arms>> = Mutex::new(None);
+static ARMS: Mutex<Memory<Arms>> = Mutex::new(Memory::new());
 
 unsafe fn named(bones: Ptr, index: usize, name: &CStr) -> bool {
     let bone = unsafe { bones.byte_add(index * 216) };
@@ -220,21 +286,26 @@ pub(super) unsafe fn apply(
     player: usize,
     torch: bool,
     item: Item,
+    radio: (Place, bool),
     hdr: Ptr,
     mask: u32,
     rot: *mut Quat,
 ) {
     let now = Instant::now();
-    let Ok(mut slot) = ARMS.lock() else { return };
-    let (mut arms, seconds) = match slot.as_ref() {
-        Some(last) if last.player == player => (
+    let Ok(mut known) = ARMS.lock() else { return };
+    let (mut arms, seconds) = match known.take(player) {
+        Some(last) => (
             last.arms,
             now.duration_since(last.updated).as_secs_f32().min(0.1),
         ),
-        _ => ([Arm::DOWN; 2], 0.0),
+        None => ([Arm::DOWN; 2], 0.0),
     };
     let fingers = unsafe { has_fingers(hdr) };
-    for ((arm, target), side) in arms.iter_mut().zip(targets(torch, item)).zip([LEFT, RIGHT]) {
+    for ((arm, target), side) in arms
+        .iter_mut()
+        .zip(targets(torch, item, radio))
+        .zip([LEFT, RIGHT])
+    {
         arm.advance(target, seconds);
         if arm.raised == 0.0 {
             continue;
@@ -248,11 +319,8 @@ pub(super) unsafe fn apply(
             unsafe { grip(hdr, mask, rot, side.fingers, &arm.pose.fingers, amount) };
         }
     }
-    *slot = Some(Arms {
-        player,
-        arms,
-        updated: now,
-    });
+    let updated = now;
+    known.keep(player, Arms { arms, updated });
 }
 
 #[cfg(test)]
@@ -261,10 +329,16 @@ mod tests {
 
     #[test]
     fn each_item_takes_the_right_hands() {
-        assert_eq!(targets(false, Item::Nothing), [None, None]);
-        assert_eq!(targets(true, Item::Nothing), [Some(TORCH), None]);
-        assert_eq!(targets(false, Item::Camera), [None, Some(CAMERA)]);
-        assert_eq!(targets(true, Item::Phone), [Some(TORCH), Some(PHONE)]);
+        let away = (Place::Pocket, false);
+        assert_eq!(targets(false, Item::Nothing, away), [None, None]);
+        assert_eq!(targets(true, Item::Nothing, away), [Some(TORCH), None]);
+        assert_eq!(targets(false, Item::Camera, away), [None, Some(CAMERA)]);
+        assert_eq!(targets(true, Item::Phone, away), [Some(TORCH), Some(PHONE)]);
+        let right = |talks| targets(true, Item::Nothing, (Place::Right, talks));
+        assert_eq!(right(false), [Some(TORCH), Some(RADIO)]);
+        assert_eq!(right(true), [Some(TORCH), Some(TALK)]);
+        let left = targets(false, Item::Camera, (Place::Left, false));
+        assert_eq!(left, [Some(RADIO.mirrored()), Some(CAMERA)]);
     }
 
     #[test]

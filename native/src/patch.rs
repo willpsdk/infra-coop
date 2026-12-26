@@ -216,15 +216,18 @@ const ACT_IDLE: i32 = 1;
 const ACT_WALK: i32 = 6;
 
 mod aboard;
+pub(crate) mod badge;
 mod calls;
 pub(crate) mod cameras;
 mod character;
 mod climb;
+pub(crate) mod computer;
 mod cutters;
 mod doors;
 mod entities;
 mod flashlight;
 pub(crate) mod held;
+mod lost;
 pub(crate) mod menu;
 mod network;
 mod partner;
@@ -232,15 +235,19 @@ mod passenger;
 mod phone;
 pub(crate) mod player;
 mod pose;
+pub(crate) mod radio;
 pub(crate) mod reading;
 pub(crate) mod restore;
 mod ride;
 pub(crate) mod saves;
 mod seat;
 mod smooth;
+pub(crate) mod spawns;
 pub(crate) mod story;
+pub(crate) mod talk;
 pub(crate) mod team;
 mod together;
+mod truck;
 mod unload;
 mod voice;
 pub(crate) mod wait;
@@ -416,6 +423,21 @@ const PATCHES: &[PatchSpec] = &[
         edits: passenger::EDITS,
     },
     PatchSpec {
+        id: "truck-driver-seat",
+        module: SERVER,
+        edits: truck::SERVER_EDITS,
+    },
+    PatchSpec {
+        id: "truck-driver-view",
+        module: CLIENT,
+        edits: truck::EDITS,
+    },
+    PatchSpec {
+        id: "truck-door-sides",
+        module: SERVER,
+        edits: doors::SERVER_EDITS,
+    },
+    PatchSpec {
         id: "truck-passenger-door",
         module: CLIENT,
         edits: doors::EDITS,
@@ -456,9 +478,59 @@ const PATCHES: &[PatchSpec] = &[
         edits: phone::EDITS,
     },
     PatchSpec {
+        id: "screen-buttons",
+        module: CLIENT,
+        edits: computer::EDITS,
+    },
+    PatchSpec {
+        id: "walkie-talkie",
+        module: SERVER,
+        edits: radio::EDITS,
+    },
+    PatchSpec {
+        id: "walkie-talkie-keys",
+        module: CLIENT,
+        edits: radio::screen::EDITS,
+    },
+    PatchSpec {
+        id: "voice-chat",
+        module: CLIENT,
+        edits: talk::EDITS,
+    },
+    PatchSpec {
+        id: "voice-settings",
+        module: CLIENT,
+        edits: talk::choice::EDITS,
+    },
+    PatchSpec {
+        id: "voice-messages",
+        module: ENGINE,
+        edits: talk::post::EDITS,
+    },
+    PatchSpec {
         id: "guest-join",
         module: ENGINE,
         edits: restore::join::ENGINE_EDITS,
+    },
+    PatchSpec {
+        id: "guest-places",
+        module: ENGINE,
+        edits: restore::places::EDITS,
+    },
+    PatchSpec {
+        // A save lists its entities by number, and the first ones are taken for
+        // players. In one from a game with fewer places those are other things,
+        // which get a new number instead.
+        id: "older-saves",
+        module: SERVER,
+        edits: &[
+            Edit::bytes(
+                0x001F_2741,
+                &[0x8B, 0x45, 0xF8, 0x50, 0x68],
+                &[0x8B, 0x77, 0x20, 0xEB, 0x2A],
+            ),
+            Edit::bytes(0x001F_381C, &[0x52, 0x68], &[0xEB, 0x3F]),
+        ],
     },
     PatchSpec {
         id: "guest-state",

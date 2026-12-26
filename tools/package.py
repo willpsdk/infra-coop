@@ -24,11 +24,12 @@ def game_files():
         files["scripts/screens/" + page.name] = page.read_bytes()
     for name in (native.EPIC_LIBRARY, native.EPIC_SETTINGS):
         files["addons/infra_mp_epic/" + name] = (native.EPIC / name).read_bytes()
-    mark = ROOT / "assets" / "mark"
-    for folder in ("models", "materials"):
-        for file in (mark / folder).rglob("*"):
-            if file.is_file():
-                files[file.relative_to(mark).as_posix()] = file.read_bytes()
+    for name in ("mark", "walkie"):
+        source = ROOT / "assets" / name
+        for folder in ("models", "materials", "scripts"):
+            for file in (source / folder).rglob("*"):
+                if file.is_file():
+                    files[file.relative_to(source).as_posix()] = file.read_bytes()
     return files
 
 

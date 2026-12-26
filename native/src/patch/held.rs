@@ -1,9 +1,10 @@
-//! Props that show the other player what someone has in their hands. They are
+//! Props that show the others what someone has in their hands. They are
 //! ordinary entities parented to the model's hand attachments, created by the
 //! server and withheld from their owner.
 
-use super::Edit;
-use super::player::{self, GUEST, HOST};
+use super::player::{self, HOST, PLAYERS};
+use super::{Edit, radio};
+use crate::talk::stage::Radio as Place;
 use crate::{Ptr, Text, command::method, console::log};
 use std::ffi::CStr;
 use std::sync::Mutex;
@@ -29,25 +30,61 @@ const CLIENT_LOCAL: usize = 0x19E8;
 // The think interface sits this far into the weapon.
 const THINKABLE: usize = 0x0C;
 
-static THINK_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+// C_BaseCombatWeapon::DrawModel, and how far its interface sits into the weapon.
+const DRAW_WEAPON: usize = 0x0003_1BA0;
+const DRAWABLE: usize = 0x04;
 
-pub(super) const CLIENT_EDITS: &[Edit] = &[Edit::hook(
-    0x004D_AEAC,
-    CAMERA_THINK,
-    || camera_think as *const () as usize,
-    &THINK_ORIGINAL,
-)];
+static THINK_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+static DRAW_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+
+// The camera's think, and how the camera and the phone are drawn.
+pub(super) const CLIENT_EDITS: &[Edit] = &[
+    Edit::hook(
+        0x004D_AEAC,
+        CAMERA_THINK,
+        || camera_think as *const () as usize,
+        &THINK_ORIGINAL,
+    ),
+    Edit::hook(
+        0x004D_AF20,
+        DRAW_WEAPON,
+        || draw_weapon as *const () as usize,
+        &DRAW_ORIGINAL,
+    ),
+    Edit::hook(
+        0x004D_FA88,
+        DRAW_WEAPON,
+        || draw_weapon as *const () as usize,
+        &DRAW_ORIGINAL,
+    ),
+];
+
+// Whether somebody else has this weapon.
+unsafe fn is_others(base: usize, weapon: Ptr) -> bool {
+    type Owner = unsafe extern "thiscall" fn(Ptr) -> Ptr;
+    let owner: Owner = unsafe { std::mem::transmute(base + CLIENT_OWNER) };
+    let owner = unsafe { owner(weapon) };
+    !owner.is_null() && unsafe { *owner.byte_add(CLIENT_LOCAL).cast::<u8>() } == 0
+}
+
+// The weapon's own model has no bone in common with the player's, so that it
+// lay at their feet. The prop in their hand is there in its place.
+unsafe extern "thiscall" fn draw_weapon(drawable: Ptr, flags: i32, instance: Ptr) -> i32 {
+    type Draw = unsafe extern "thiscall" fn(Ptr, i32, Ptr) -> i32;
+    let address = DRAW_ORIGINAL.load(Ordering::Acquire);
+    if unsafe { is_others(address - DRAW_WEAPON, drawable.byte_sub(DRAWABLE)) } {
+        return 0;
+    }
+    let original: Draw = unsafe { std::mem::transmute(address) };
+    unsafe { original(drawable, flags, instance) }
+}
 
 // The camera's think reads its owner's first-person viewmodel without looking.
 // Another player has none here, so raising their camera would crash the game.
 unsafe extern "thiscall" fn camera_think(think: Ptr) {
     type Think = unsafe extern "thiscall" fn(Ptr);
-    type Owner = unsafe extern "thiscall" fn(Ptr) -> Ptr;
     let address = THINK_ORIGINAL.load(Ordering::Acquire);
-    let base = address - CAMERA_THINK;
-    let owner: Owner = unsafe { std::mem::transmute(base + CLIENT_OWNER) };
-    let owner = unsafe { owner(think.byte_sub(THINKABLE)) };
-    if !owner.is_null() && unsafe { *owner.byte_add(CLIENT_LOCAL).cast::<u8>() } == 0 {
+    if unsafe { is_others(address - CAMERA_THINK, think.byte_sub(THINKABLE)) } {
         return;
     }
     let original: Think = unsafe { std::mem::transmute(address) };
@@ -93,6 +130,18 @@ const PHONE: Kind = Kind {
     origin: [2.4, 1.0, 0.5],
     angles: [0.0, 90.0, 30.0],
 };
+const RADIO_RIGHT: Kind = Kind {
+    model: c"models/weapons/w_walkie.mdl",
+    hand: c"right_hand",
+    origin: [2.35, 1.14, 0.9],
+    angles: [0.0, 90.0, 16.0],
+};
+const RADIO_LEFT: Kind = Kind {
+    model: RADIO_RIGHT.model,
+    hand: c"left_hand",
+    origin: [2.35, 1.14, -0.9],
+    angles: [0.0, 90.0, 164.0],
+};
 
 #[derive(Clone, Copy)]
 struct Prop {
@@ -102,14 +151,21 @@ struct Prop {
     wanted: Instant,
 }
 
+// A prop is gone only some time after it was removed. Until then whoever had it
+// in their hands must not see it, for it would be right before their eyes.
+const GONE: Duration = Duration::from_millis(500);
+
 // Per player: the left hand and the right hand.
 struct Hands {
-    props: [[Option<Prop>; 2]; 2],
+    props: [[Option<Prop>; 2]; PLAYERS],
+    // Whose it was, its edict, and when it was removed.
+    removed: Vec<(usize, usize, Instant)>,
     swept: bool,
 }
 
 static HANDS: Mutex<Hands> = Mutex::new(Hands {
-    props: [[None; 2]; 2],
+    props: [[None; 2]; PLAYERS],
+    removed: Vec::new(),
     swept: false,
 });
 
@@ -122,26 +178,33 @@ unsafe fn precache() {
         return;
     }
     let add: Precache = unsafe { std::mem::transmute(method(engine, PRECACHE_MODEL)) };
-    for kind in [TORCH, CAMERA, PHONE] {
-        unsafe { add(engine, kind.model.as_ptr(), true) };
+    let props = [TORCH, CAMERA, PHONE, RADIO_RIGHT].map(|kind| kind.model);
+    for model in props.iter().chain(&radio::MODELS) {
+        unsafe { add(engine, model.as_ptr(), true) };
     }
 }
 
 pub(crate) fn begin() {
     unsafe { precache() };
     if let Ok(mut hands) = HANDS.lock() {
-        hands.props = [[None; 2]; 2];
+        hands.props = [[None; 2]; PLAYERS];
+        hands.removed.clear();
         hands.swept = false;
     }
 }
 
 // The edicts that the player in this slot must not be sent.
 pub(crate) fn hidden_from(slot: usize) -> impl Iterator<Item = usize> {
-    let own = HANDS.lock().ok().and_then(|hands| {
-        slot.checked_sub(1)
-            .and_then(|i| hands.props.get(i).copied())
+    let own = HANDS.lock().map(|hands| {
+        let props = slot.checked_sub(1).and_then(|i| hands.props.get(i));
+        let held = props.into_iter().flatten().flatten();
+        let removed = hands.removed.iter();
+        let removed = removed.filter(|(whose, _, at)| *whose == slot && at.elapsed() < GONE);
+        held.map(|prop| prop.index)
+            .chain(removed.map(|(_, index, _)| *index))
+            .collect::<Vec<_>>()
     });
-    own.into_iter().flatten().flatten().map(|prop| prop.index)
+    own.unwrap_or_default().into_iter()
 }
 
 unsafe fn still_there(prop: &Prop) -> Option<Ptr> {
@@ -260,7 +323,7 @@ pub(super) unsafe fn item(base: usize, player: Ptr) -> &'static CStr {
     }
 }
 
-unsafe fn wanted(base: usize, player: Ptr) -> [Option<&'static Kind>; 2] {
+unsafe fn wanted(base: usize, slot: usize, player: Ptr) -> [Option<&'static Kind>; 2] {
     let effects = unsafe { *player.byte_add(EFFECTS).cast::<u8>() };
     if !unsafe { player::alive(player) } || effects & EF_NODRAW != 0 {
         return [None, None];
@@ -271,10 +334,17 @@ unsafe fn wanted(base: usize, player: Ptr) -> [Option<&'static Kind>; 2] {
         b"infra_phone" => Some(&PHONE),
         _ => None,
     };
-    [torch.then_some(&TORCH), right]
+    // The radio is only ever in a hand that holds nothing else.
+    let radio = radio::shown(slot).0;
+    [
+        torch
+            .then_some(&TORCH)
+            .or((radio == Place::Left).then_some(&RADIO_LEFT)),
+        right.or((radio == Place::Right).then_some(&RADIO_RIGHT)),
+    ]
 }
 
-// Once per server frame while two can play.
+// Once per server frame in a co-op game.
 pub(crate) fn frame() {
     let Some(base) = player::server() else { return };
     let Ok(mut hands) = HANDS.lock() else { return };
@@ -286,9 +356,11 @@ pub(crate) fn frame() {
         hands.swept = true;
     }
     let now = Instant::now();
-    for (slot, props) in [HOST, GUEST].into_iter().zip(&mut hands.props) {
+    let Hands { props, removed, .. } = &mut *hands;
+    removed.retain(|(_, _, at)| now.duration_since(*at) < GONE);
+    for (slot, props) in player::slots().zip(props) {
         let player = unsafe { player::connected(slot) };
-        let kinds = player.map_or([None, None], |p| unsafe { wanted(base, p) });
+        let kinds = player.map_or([None, None], |p| unsafe { wanted(base, slot, p) });
         for (prop, kind) in props.iter_mut().zip(kinds) {
             if let Some(current) = prop {
                 let entity = unsafe { still_there(current) };
@@ -305,6 +377,7 @@ pub(crate) fn frame() {
                     continue;
                 }
                 if let Some(entity) = entity {
+                    removed.push((slot, current.index, now));
                     unsafe { remove(base, entity) };
                 }
                 *prop = None;

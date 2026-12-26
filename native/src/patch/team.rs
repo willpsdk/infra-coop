@@ -1,5 +1,5 @@
-use super::{Edit, cameras};
-use crate::patch::player::{self, GUEST, HOST, Vector};
+use super::{Edit, cameras, lost, spawns};
+use crate::patch::player::{self, HOST, PLAYERS, Vector};
 use crate::{Ptr, Text, checkpoint, command::method, console::log, session};
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -15,6 +15,8 @@ const CHANGE_NOW: usize = 0x0023_8FE0;
 // CBaseEntity::m_hGroundEntity
 const GROUND: usize = 0x158;
 const AMMO: usize = 0x750;
+const SET_LOCAL_ANGLES: usize = 0x000B_E420;
+const SNAP_EYE_ANGLES: usize = 0x001A_E890;
 const AMMO_TYPES: usize = 32;
 // Whole D and AA batteries, derived from the ammo counts.
 const BATTERIES: usize = 0x1850;
@@ -146,11 +148,11 @@ pub(super) const ENGINE_EDITS: &[Edit] = &[
 
 struct Team {
     // Places where each player recently stood upright, newest last.
-    trails: [VecDeque<Vector>; 2],
+    trails: [VecDeque<Vector>; PLAYERS],
     sampled: Option<Instant>,
     save: bool,
     saved: Option<Instant>,
-    // First moment the host, and both players, were in the map.
+    // First moment the host, and someone else as well, were in the map.
     host_in: Option<Instant>,
     both_in: Option<Instant>,
     started: bool,
@@ -176,7 +178,7 @@ fn may_reload(last: &mut Option<(Instant, u32)>, now: Instant) -> bool {
 }
 
 static TEAM: Mutex<Team> = Mutex::new(Team {
-    trails: [VecDeque::new(), VecDeque::new()],
+    trails: [const { VecDeque::new() }; PLAYERS],
     sampled: None,
     save: false,
     saved: None,
@@ -192,7 +194,7 @@ pub(crate) fn begin(restored: bool) {
     player::forget_hold();
     if let Ok(mut team) = TEAM.lock() {
         *team = Team {
-            trails: [VecDeque::new(), VecDeque::new()],
+            trails: [const { VecDeque::new() }; PLAYERS],
             sampled: None,
             save: false,
             saved: None,
@@ -268,7 +270,7 @@ fn side(yaw: f32, x: f32, y: f32) -> u8 {
     }
 }
 
-// After a cutscene, which leaves both players in one place. Where they came from
+// After a cutscene, which leaves all players in one place. Where they came from
 // may be behind a door by now, so only the space around the other counts, and
 // that behind them last.
 pub(super) unsafe fn stand_beside(entity: Ptr, anchor: Ptr) {
@@ -277,8 +279,12 @@ pub(super) unsafe fn stand_beside(entity: Ptr, anchor: Ptr) {
     let to = unsafe { player::origin(anchor) };
     let mut free = unsafe { around(entity, &to, &[45.0, APART]) };
     let yaw = unsafe { player::angles(anchor) }[1];
-    free.sort_by_key(|spot| side(yaw, spot[0] - to[0], spot[1] - to[1]));
-    let spot = free.first().copied().unwrap_or(to);
+    let side = |spot: &Vector| side(yaw, spot[0] - to[0], spot[1] - to[1]);
+    free.sort_by_key(side);
+    // Several guests spread out over what is not behind it.
+    let good = free.iter().filter(|spot| side(spot) < 2).count().max(1);
+    let guest = unsafe { player::slot_of_entity(entity) }.saturating_sub(HOST + 1);
+    let spot = free.get(guest % good).copied().unwrap_or(to);
     unsafe { set(entity, &spot) };
 }
 
@@ -326,14 +332,15 @@ unsafe fn place(entity: Ptr, anchor: Ptr, accept: impl Fn() -> bool) -> bool {
     found
 }
 
+// Someone alive to appear beside, the host if possible.
 unsafe fn partner(entity: Ptr) -> Option<Ptr> {
-    let other = match unsafe { player::slot_of_entity(entity) } {
-        HOST => GUEST,
-        GUEST => HOST,
-        _ => return None,
-    };
-    let other = unsafe { player::connected(other) }?;
-    unsafe { player::alive(other) }.then_some(other)
+    let slot = unsafe { player::slot_of_entity(entity) };
+    if slot == 0 {
+        return None;
+    }
+    unsafe { player::others(slot) }
+        .map(|(_, other)| other)
+        .find(|&other| unsafe { player::alive(other) })
 }
 
 // A player without an entity in the save has joined.
@@ -349,6 +356,11 @@ unsafe extern "thiscall" fn spawn_spot(rules: Ptr, this: Ptr) -> Ptr {
     let stock = unsafe { original(rules, this) };
     if session::coop_active()
         && let Some(base) = player::server()
+        && let Some(start) = spawns::of(unsafe { player::slot_of_entity(this) })
+    {
+        unsafe { start_at(base, start, this) };
+    } else if session::coop_active()
+        && let Some(base) = player::server()
         && let Some(other) = unsafe { partner(this) }
     {
         let set: player::SetVector =
@@ -362,6 +374,20 @@ unsafe extern "thiscall" fn spawn_spot(rules: Ptr, this: Ptr) -> Ptr {
         log("team: spawned where the other player is");
     }
     stock
+}
+
+// The map's own place for this player: position, body and view, as the game sets
+// them for its own start.
+unsafe fn start_at(base: usize, ([x, y, z], angles): spawns::Start, this: Ptr) {
+    for (function, value) in [
+        (player::SET_LOCAL_ORIGIN, [x, y, z + 1.0]),
+        (SET_LOCAL_ANGLES, angles),
+        (SNAP_EYE_ANGLES, angles),
+    ] {
+        let set: player::SetVector = unsafe { std::mem::transmute(base + function) };
+        unsafe { set(this, &value) };
+    }
+    log("team: spawned at the map's start for this player");
 }
 
 unsafe extern "thiscall" fn spawn(this: Ptr) {
@@ -424,7 +450,7 @@ unsafe fn landmark_origin(base: usize, landmark: Text) -> Option<Vector> {
 // The next map places everyone by their offset from the landmark. Someone far
 // from the exit would arrive inside a wall or under the world, or on top of the
 // shaft that the other went down. So whoever set it off, or else is nearest to
-// it, brings the other to their own place. The map's transition volume cannot be
+// it, brings the others to their own place. The map's transition volume cannot be
 // relied on for this: some exits have none, and then it accepts everyone.
 unsafe fn gather(landmark: Text) {
     let Some(base) = player::server() else { return };
@@ -433,7 +459,7 @@ unsafe fn gather(landmark: Text) {
     let Some(exit) = (unsafe { landmark_origin(base, landmark) }) else {
         return;
     };
-    let players = [HOST, GUEST].map(|slot| unsafe { player::in_slot(slot) });
+    let players: [_; PLAYERS] = std::array::from_fn(|i| unsafe { player::in_slot(HOST + i) });
     let away = |p: Ptr| distance(&unsafe { player::origin(p) }, &exit);
     let alive = |&p: &Ptr| unsafe { player::alive(p) };
     let first = unsafe { player::from_handle(LEADER.load(Ordering::Acquire)) }.filter(alive);
@@ -509,14 +535,16 @@ pub(crate) fn frame() {
         return;
     }
     let now = Instant::now();
-    let players = [HOST, GUEST].map(|slot| unsafe { player::connected(slot) });
+    let players: [_; PLAYERS] = std::array::from_fn(|i| unsafe { player::connected(HOST + i) });
 
     // A restored guest whose client is still on its way must not come to harm.
-    if players[GUEST - 1].is_none()
-        && !player::is_held()
-        && let Some(guest) = unsafe { player::in_slot(GUEST) }
-    {
-        unsafe { player::hold(guest) };
+    for (slot, player) in player::slots().zip(players).skip(1) {
+        if player.is_none()
+            && !player::is_held(slot)
+            && let Some(guest) = unsafe { player::in_slot(slot) }
+        {
+            unsafe { player::hold(guest) };
+        }
     }
     if players[HOST - 1].is_none() {
         return;
@@ -525,10 +553,15 @@ pub(crate) fn frame() {
         .iter()
         .flatten()
         .all(|&p| unsafe { player::alive(p) });
-    let all_dead = !players
-        .iter()
-        .flatten()
-        .any(|&p| unsafe { player::alive(p) });
+    let lost = unsafe { lost::is_lost() };
+    let over = if lost {
+        !all_alive
+    } else {
+        !players
+            .iter()
+            .flatten()
+            .any(|&p| unsafe { player::alive(p) })
+    };
 
     let Ok(mut team) = TEAM.lock() else { return };
     if team.sampled.is_none_or(|t| now.duration_since(t) >= SAMPLE) {
@@ -550,7 +583,7 @@ pub(crate) fn frame() {
     }
 
     let host_in = *team.host_in.get_or_insert(now);
-    if players[GUEST - 1].is_some() {
+    if players[HOST..].iter().any(Option::is_some) {
         team.both_in.get_or_insert(now);
     }
     if !team.started
@@ -563,8 +596,8 @@ pub(crate) fn frame() {
         team.save = true;
     }
 
-    team.stuck &= all_dead;
-    if all_dead && !team.stuck {
+    team.stuck &= over;
+    if over && !team.stuck {
         team.wiped.get_or_insert(now);
     }
     if let Some(wiped) = team.wiped {
@@ -582,7 +615,7 @@ pub(crate) fn frame() {
         team.stuck = !allowed;
         drop(team);
         if allowed {
-            log("team: everyone died, loading the last checkpoint");
+            log("team: loading the last checkpoint");
             player::queue(c"mp_load\n");
         } else {
             log("team: the checkpoint keeps killing you, so it was not reloaded");
@@ -596,6 +629,7 @@ pub(crate) fn frame() {
         .flatten()
         .all(|&p| unsafe { player::flags(p) } & ON_GROUND != 0);
     if team.save
+        && !lost
         && all_alive
         && all_standing
         && !unsafe { cameras::running() }

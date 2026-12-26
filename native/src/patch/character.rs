@@ -1,5 +1,7 @@
-use super::Edit;
+use super::player::{self, PLAYERS};
+use super::{Edit, entities, talk};
 use crate::Ptr;
+use crate::talk::stage::Radio as Place;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod arms;
@@ -36,11 +38,33 @@ pub(super) const EDITS: &[Edit] = &[Edit::hook(
     &ORIG_BLEND,
 )];
 
+// What is remembered about each of the other players, by their address. When there
+// are too many, whoever has not been drawn for longest is forgotten.
+struct Memory<T>(Vec<(usize, T)>);
+
+impl<T> Memory<T> {
+    const fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    fn take(&mut self, player: usize) -> Option<T> {
+        let at = self.0.iter().position(|(known, _)| *known == player)?;
+        Some(self.0.remove(at).1)
+    }
+
+    fn keep(&mut self, player: usize, value: T) {
+        if self.0.len() >= PLAYERS {
+            self.0.remove(0);
+        }
+        self.0.push((player, value));
+    }
+}
+
 unsafe fn field<T: Copy>(object: Ptr, offset: usize) -> T {
     unsafe { object.byte_add(offset).cast::<T>().read_unaligned() }
 }
 
-// What the partner has out: whether the flashlight is on, and the weapon.
+// What another player has out: whether the flashlight is on, and the weapon.
 unsafe fn holding(base: usize, player: Ptr) -> (bool, arms::Item) {
     if unsafe { field::<u8>(player, LIFE) } != 0 {
         return (false, arms::Item::Nothing);
@@ -87,6 +111,10 @@ unsafe extern "thiscall" fn blend(
         let joints = unsafe { std::slice::from_raw_parts_mut(rot, 21) };
         stance::crouch(unsafe { &mut *pos }, joints, amount);
     }
-    let (torch, item) = unsafe { holding(addr - BLEND, player) };
-    unsafe { arms::apply(player as usize, torch, item, hdr, mask, rot) };
+    let base = addr - BLEND;
+    let (torch, item) = unsafe { holding(base, player) };
+    let radio = player::slots()
+        .find(|&slot| unsafe { entities::in_slot(base, slot) } == Some(player))
+        .map_or((Place::None, false), talk::radio);
+    unsafe { arms::apply(player as usize, torch, item, radio, hdr, mask, rot) };
 }

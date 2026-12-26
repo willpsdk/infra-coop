@@ -1,0 +1,10 @@
+"VertexLitGeneric"
+{
+	"$basetexture"			"models/weapons/v_walkie/walkie_talkie"
+	"$bumpmap"				"models/weapons/v_walkie/walkie_talkie_n"
+
+	"$phong"				"1"
+	"$phongboost"			"2"
+	"$phongexponent"		"25"
+	"$phongfresnelranges"	"[0.2 0.5 1]"
+}

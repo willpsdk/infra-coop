@@ -1,11 +1,11 @@
 use super::Edit;
 use crate::patch::{
     held,
-    player::{self, GUEST, HOST},
+    player::{self, HOST},
     ride, team,
 };
 use crate::{Ptr, console::log};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 // engine.dll 6905: CGameClient::SpawnPlayer and CGameClient::ActivatePlayer.
 const SPAWN: usize = 0x0011_C8B0;
@@ -27,8 +27,10 @@ static ACTIVATE_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static TRANSMIT_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static DISCONNECT_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static FREE_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
-static HELD: AtomicBool = AtomicBool::new(false);
-static KEPT: AtomicBool = AtomicBool::new(false);
+// The slot whose player outlives their client, for the moment that takes.
+static HELD: AtomicUsize = AtomicUsize::new(0);
+// Slots, one bit each, whose player was there already.
+static KEPT: AtomicUsize = AtomicUsize::new(0);
 
 type Client = unsafe extern "thiscall" fn(Ptr);
 type CheckTransmit = unsafe extern "thiscall" fn(Ptr, Ptr, *const u16, i32);
@@ -76,7 +78,7 @@ pub(in crate::patch) const SERVER_EDITS: &[Edit] = &[
 unsafe fn keep_player(client: Ptr, base: usize, original: Client) -> bool {
     let edict = unsafe { *client.byte_add(CLIENT_EDICT).cast::<Ptr>() };
     let loading = (base + LOADING) as *mut u8;
-    if unsafe { player::slot_of(edict) } != GUEST
+    if unsafe { player::slot_of(edict) } <= HOST
         || unsafe { player::on_edict(edict) }.is_none()
         || unsafe { loading.read() } != 0
     {
@@ -95,8 +97,10 @@ unsafe extern "thiscall" fn spawn(client: Ptr) {
     let addr = SPAWN_ORIGINAL.load(Ordering::Acquire);
     let original: Client = unsafe { std::mem::transmute(addr) };
     if unsafe { keep_player(client, addr - SPAWN, original) } {
-        KEPT.store(true, Ordering::Release);
-        log("join: keeping the guest's existing player");
+        let edict = unsafe { *client.byte_add(CLIENT_EDICT).cast::<Ptr>() };
+        let slot = unsafe { player::slot_of(edict) };
+        KEPT.fetch_or(1 << slot, Ordering::AcqRel);
+        log(&format!("join: keeping the existing player of slot {slot}"));
     }
 }
 
@@ -104,9 +108,10 @@ unsafe extern "thiscall" fn activate(client: Ptr) {
     let addr = ACTIVATE_ORIGINAL.load(Ordering::Acquire);
     let original: Client = unsafe { std::mem::transmute(addr) };
     let edict = unsafe { *client.byte_add(CLIENT_EDICT).cast::<Ptr>() };
-    let kept = unsafe { player::slot_of(edict) } == GUEST && KEPT.swap(false, Ordering::AcqRel);
+    let slot = unsafe { player::slot_of(edict) };
+    let kept = KEPT.fetch_and(!(1 << slot), Ordering::AcqRel) & (1 << slot) != 0;
     unsafe { keep_player(client, addr - ACTIVATE, original) };
-    if unsafe { player::slot_of(edict) } == GUEST
+    if slot > HOST
         && let Some(guest) = unsafe { player::on_edict(edict) }
     {
         unsafe { player::release(guest) };
@@ -138,7 +143,7 @@ unsafe extern "thiscall" fn check_transmit(this: Ptr, info: Ptr, indices: *const
     unsafe { original(this, info, indices, count) };
 
     let listed = unsafe { std::slice::from_raw_parts(indices, count.max(0) as usize) };
-    for slot in HOST..=GUEST {
+    for slot in player::slots() {
         // The list is sorted and the world is entity 0.
         if !listed
             .iter()
@@ -150,13 +155,34 @@ unsafe extern "thiscall" fn check_transmit(this: Ptr, info: Ptr, indices: *const
         }
     }
 
-    // On a ride the partner stands somewhere else than where they are seen.
+    // Nobody sees a body that nobody plays, nor what it carries.
     let viewer = unsafe { player::slot_of(*info.cast::<Ptr>()) };
-    if let HOST | GUEST = viewer
-        && let partner = HOST + GUEST - viewer
-        && unsafe { ride::aboard(partner) }
-    {
-        for index in held::hidden_from(partner).chain([partner]) {
+    let hide = |index: usize| unsafe {
+        clear(*info.byte_add(TRANSMIT).cast(), index);
+        clear(*info.byte_add(TRANSMIT_ALWAYS).cast(), index);
+    };
+    let empty = player::slots().filter(|&slot| slot > HOST && slot != viewer);
+    let empty: Vec<_> = empty
+        .filter_map(|slot| Some((slot, unsafe { player::left_behind(slot) }?)))
+        .collect();
+    for &(slot, _) in &empty {
+        hide(slot);
+    }
+    if !empty.is_empty() {
+        for index in listed.iter().map(|&i| usize::from(i)) {
+            let thing = unsafe { player::entity_on(player::edict(index)) };
+            let holder = thing.and_then(|thing| unsafe { player::parent(thing) });
+            if holder.is_some_and(|holder| empty.iter().any(|&(_, body)| body == holder)) {
+                hide(index);
+            }
+        }
+    }
+
+    // On a ride the others stand somewhere else than where they are seen.
+    let riders = player::slots()
+        .filter(|&slot| viewer != 0 && slot != viewer && unsafe { ride::aboard(slot) });
+    for rider in riders {
+        for index in held::hidden_from(rider).chain([rider]) {
             if listed.iter().any(|&i| usize::from(i) == index) {
                 set(unsafe { *info.byte_add(TRANSMIT).cast() }, index);
             }
@@ -165,20 +191,18 @@ unsafe extern "thiscall" fn check_transmit(this: Ptr, info: Ptr, indices: *const
 
     // Nobody sees the stand-in prop that shows their own item to others.
     for index in held::hidden_from(viewer) {
-        unsafe {
-            clear(*info.byte_add(TRANSMIT).cast(), index);
-            clear(*info.byte_add(TRANSMIT_ALWAYS).cast(), index);
-        }
+        hide(index);
     }
 }
 
 unsafe extern "thiscall" fn disconnect(this: Ptr, edict: Ptr) {
-    if unsafe { player::slot_of(edict) } == GUEST
+    let slot = unsafe { player::slot_of(edict) };
+    if slot > HOST
         && let Some(guest) = unsafe { player::on_edict(edict) }
         && unsafe { player::alive(guest) }
     {
         unsafe { player::hold(guest) };
-        HELD.store(true, Ordering::Release);
+        HELD.store(slot, Ordering::Release);
         log("join: guest left, keeping their player for a reconnect");
         return;
     }
@@ -189,7 +213,8 @@ unsafe extern "thiscall" fn disconnect(this: Ptr, edict: Ptr) {
 
 // CGameServer::RemoveClientFromGame frees the entity right after the disconnect.
 unsafe extern "thiscall" fn free(this: Ptr, edict: Ptr) {
-    if HELD.swap(false, Ordering::AcqRel) && unsafe { player::slot_of(edict) } == GUEST {
+    let held = HELD.swap(0, Ordering::AcqRel);
+    if held != 0 && unsafe { player::slot_of(edict) } == held {
         return;
     }
     let addr = FREE_ORIGINAL.load(Ordering::Acquire);

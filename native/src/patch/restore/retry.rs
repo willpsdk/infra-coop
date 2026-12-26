@@ -2,7 +2,7 @@
 //! the main menu, and its shutdown can take the new connection down with it. The
 //! command then had to be typed again.
 
-use super::super::{engine_base, menu, player};
+use super::super::{engine_base, menu, player, radio};
 use super::{ADDRESS_AT, ADDRESS_COUNT, ADDRESSES, SIGNON, SPAWNED, STRING_GET};
 use super::{KillTimer, SetTimer, recent_shutdown};
 use crate::{Ptr, Text, console::log, room, session};
@@ -179,6 +179,7 @@ fn client() -> Option<(usize, Ptr)> {
 unsafe extern "system" fn poll(_: Ptr, _: u32, _: usize, _: u32) {
     room::tick();
     menu::tick();
+    radio::screen::tick();
     let Some((base, client)) = client() else {
         return;
     };

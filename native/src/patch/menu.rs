@@ -2,6 +2,7 @@
 //! `scripts/screens/infra_mp_*.res`, shown on the office computer. The host then
 //! picks a save or a chapter on the game's own wall projector.
 
+use super::player::PLAYERS;
 use super::{Edit, client_base, player, saves};
 use crate::room::{self, CODE_LENGTH, Lobby, View};
 use crate::{Ptr, Text, command, command::method, console::log};
@@ -152,7 +153,7 @@ static MENU: Mutex<Menu> = Mutex::new(Menu {
 static VISITS: AtomicUsize = AtomicUsize::new(0);
 
 // Without our files the menu stays as it was.
-fn installed() -> bool {
+pub(super) fn installed() -> bool {
     static INSTALLED: OnceLock<bool> = OnceLock::new();
     *INSTALLED.get_or_init(|| {
         let game = std::env::current_exe()
@@ -185,7 +186,7 @@ fn screen() -> Option<Ptr> {
     (!screen.is_null()).then_some(screen)
 }
 
-unsafe fn set_text(screen: Ptr, name: &CStr, value: &str) {
+pub(super) unsafe fn set_text(screen: Ptr, name: &CStr, value: &str) {
     let Ok(value) = CString::new(value.replace('#', " ")) else {
         return;
     };
@@ -195,13 +196,18 @@ unsafe fn set_text(screen: Ptr, name: &CStr, value: &str) {
     }
 }
 
-pub(super) unsafe fn enable(screen: Ptr, name: &CStr, enabled: bool) {
+pub(super) unsafe fn child(screen: Ptr, name: &CStr) -> Option<Ptr> {
     type Find = unsafe extern "thiscall" fn(Ptr, Text, bool) -> Ptr;
-    let Some(base) = client_base() else { return };
     unsafe {
-        let find: Find = std::mem::transmute(base + FIND_CHILD);
+        let find: Find = std::mem::transmute(client_base()? + FIND_CHILD);
         let child = find(screen, name.as_ptr(), true);
-        if !child.is_null() {
+        (!child.is_null()).then_some(child)
+    }
+}
+
+pub(super) unsafe fn enable(screen: Ptr, name: &CStr, enabled: bool) {
+    unsafe {
+        if let Some(child) = child(screen, name) {
             let set: SetFlag = std::mem::transmute(method(child, SET_ENABLED));
             set(child, enabled);
         }
@@ -250,16 +256,34 @@ fn status(view: &View, idle: &'static str) -> &'static str {
 }
 
 fn lobby_status(room: &Lobby, saves: bool, copied: bool) -> String {
-    match (&room.partner, room.hosting, room.playing) {
-        (None, true, _) if copied => "Code copied. Give it to your partner.".into(),
-        (None, true, _) => "Give this code to your partner.".into(),
-        (Some(name), true, _) if saves => {
-            format!("{name} is here. Continue your story or start a new game.")
-        }
-        (Some(name), true, _) => format!("{name} is here. Start a new game."),
-        (_, false, true) => "The game is running.".into(),
-        (_, false, false) => "Waiting for the host to choose a game...".into(),
+    let here = match room.others.as_slice() {
+        [] if copied => return "Code copied. Give it to your friends.".into(),
+        [] => return format!("Give this code to your friends. Up to {PLAYERS} can play."),
+        _ if !room.hosting && room.playing => return "The game is running.".into(),
+        _ if !room.hosting => return "Waiting for the host to choose a game...".into(),
+        [name] => format!("{name} is here."),
+        others => format!("{} players are here.", others.len() + 1),
+    };
+    let next = if room.playing {
+        "The game is running."
+    } else if saves {
+        "Continue your story or start a new game."
+    } else {
+        "Start a new game."
+    };
+    format!("{here} {next}")
+}
+
+// What each line of the list of players says, the host first.
+fn players(room: &Lobby) -> [String; PLAYERS] {
+    let mut names: Vec<&str> = room.others.iter().map(String::as_str).collect();
+    // A guest comes after the host, who may not be known yet.
+    let mine = if room.hosting { 0 } else { 1 };
+    if names.len() < mine {
+        names.push("...");
     }
+    names.insert(mine, &room.me);
+    std::array::from_fn(|i| (*names.get(i).unwrap_or(&"Open")).into())
 }
 
 unsafe fn show(screen: Ptr, page: &str, shown: &Shown) {
@@ -267,12 +291,16 @@ unsafe fn show(screen: Ptr, page: &str, shown: &Shown) {
     unsafe {
         match page {
             COOP => {
-                set_text(screen, c"status", status(view, "Play INFRA with a friend."));
+                set_text(
+                    screen,
+                    c"status",
+                    status(view, "Play INFRA with up to three friends."),
+                );
                 enable(screen, c"create_button", view.busy.is_empty());
                 enable(screen, c"join_button", view.busy.is_empty());
             }
             JOIN => {
-                let idle = "Type the code from your partner's screen.";
+                let idle = "Type the code from the host's screen.";
                 set_text(screen, c"status", status(view, idle));
                 set_text(screen, c"code", &boxes(&shown.typed));
                 let full = shown.typed.len() == CODE_LENGTH;
@@ -280,25 +308,22 @@ unsafe fn show(screen: Ptr, page: &str, shown: &Shown) {
             }
             HOST | GUEST => {
                 let Some(room) = &view.room else { return };
-                let empty = "Waiting for your partner...";
-                let partner = room.partner.as_deref().unwrap_or(empty);
-                let (first, second) = if room.hosting {
-                    (room.me.as_str(), partner)
-                } else {
-                    (partner, room.me.as_str())
-                };
                 set_text(screen, c"code", &boxes(&room.code));
-                set_text(screen, c"player_1", first);
-                set_text(screen, c"player_2", second);
+                let lines = [c"player_1", c"player_2", c"player_3", c"player_4"];
+                for (line, name) in lines.into_iter().zip(players(room)) {
+                    set_text(screen, line, &name);
+                }
+                let count = format!("PLAYERS  {} / {PLAYERS}", room.others.len() + 1);
+                set_text(screen, c"players_title", &count);
                 set_text(
                     screen,
                     c"status",
                     &lobby_status(room, shown.saves, shown.copied),
                 );
-                let both = room.partner.is_some();
-                enable(screen, c"continue_button", both && shown.saves);
-                enable(screen, c"load_button", both && shown.saves);
-                enable(screen, c"new_button", both);
+                let together = !room.others.is_empty();
+                enable(screen, c"continue_button", together && shown.saves);
+                enable(screen, c"load_button", together && shown.saves);
+                enable(screen, c"new_button", together);
                 enable(screen, c"rejoin_button", room.playing);
             }
             _ => {}
@@ -447,7 +472,7 @@ fn join_when_complete() {
     }
 }
 
-// Starts a game the way the menu does, but for two. The stock path goes through
+// Starts a game the way the menu does, but for several. The stock path goes through
 // the matchmaking of the engine, which only knows games for one.
 unsafe fn fade_into(screen: Ptr, command: &str) {
     let Some(base) = client_base() else { return };
@@ -485,7 +510,7 @@ fn coop_command(command: &str) -> Option<String> {
         return None;
     }
     match command.split_whitespace().next()? {
-        "map" => Some(format!("maxplayers 2;map {word}")),
+        "map" => Some(format!("maxplayers {PLAYERS};map {word}")),
         "load" => Some(format!("load {word}")),
         _ => None,
     }
@@ -695,7 +720,7 @@ mod tests {
                 code: "ABC234".into(),
                 hosting,
                 me: "Me".into(),
-                partner: None,
+                others: Vec::new(),
                 playing: false,
             }),
             ..View::default()
@@ -714,11 +739,24 @@ mod tests {
     }
 
     #[test]
-    fn projector_clicks_start_a_game_for_two() {
+    fn everyone_is_listed_after_the_host() {
+        let mut room = view(Some(true)).room.unwrap();
+        assert_eq!(players(&room), ["Me", "Open", "Open", "Open"]);
+        room.others = vec!["Ann".into(), "Bob".into(), "Cat".into()];
+        assert_eq!(players(&room), ["Me", "Ann", "Bob", "Cat"]);
+        assert!(lobby_status(&room, true, false).starts_with("4 players are here. Continue"));
+        room.hosting = false;
+        assert_eq!(players(&room), ["Ann", "Me", "Bob", "Cat"]);
+        room.others.clear();
+        assert_eq!(players(&room), ["...", "Me", "Open", "Open"]);
+    }
+
+    #[test]
+    fn projector_clicks_start_a_game_for_four() {
         let start = |command| coop_command(command);
         assert_eq!(
             start("map infra_c1_m1_office").as_deref(),
-            Some("maxplayers 2;map infra_c1_m1_office")
+            Some("maxplayers 4;map infra_c1_m1_office")
         );
         assert_eq!(start("load slot_1").as_deref(), Some("load slot_1"));
         assert_eq!(start("engine ent_fire menu_main_relay trigger"), None);

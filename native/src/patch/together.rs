@@ -1,10 +1,10 @@
-//! Keeps the level from shutting between the two players. In many places a door
+//! Keeps the level from shutting between the players. In many places a door
 //! closes or a tunnel caves in right behind whoever walks through a trigger. In
-//! co-op these triggers wait until both have gone through, and a lift that never
-//! comes back waits until both are in it.
+//! co-op these triggers wait until all have gone through, and a lift that never
+//! comes back waits until all are in it.
 
 use super::Edit;
-use super::player::{self, GUEST, HOST, Vector};
+use super::player::{self, HOST, PLAYERS, Vector};
 use crate::{Ptr, command::method, console::log, session};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -48,9 +48,9 @@ pub(super) const EDITS: &[Edit] = &[
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Rule {
-    // Both have gone through.
+    // All have gone through.
     Through,
-    // Both are inside at the same time.
+    // All are inside at the same time.
     Inside,
 }
 use Rule::{Inside, Through};
@@ -155,11 +155,14 @@ struct Visit {
     through: bool,
 }
 
+// Who is in the game and alive.
+type Present = [bool; PLAYERS];
+
 struct Gate {
     trigger: u32,
     rule: Rule,
     way: Way,
-    visits: [Visit; 2],
+    visits: [Visit; PLAYERS],
     open: bool,
 }
 
@@ -171,13 +174,14 @@ impl Gate {
     }
 
     // Whether the trigger may go off for this player, who touches it now.
-    fn touch(&mut self, who: usize, now: Instant) -> bool {
+    fn touch(&mut self, who: usize, present: Present, now: Instant) -> bool {
         self.visits[who].touched = Some(now);
-        let other = 1 - who;
+        let others = || (0..PLAYERS).filter(|&other| other != who && present[other]);
         match self.rule {
-            Inside => self.inside(other, now),
+            Inside => others().all(|other| self.inside(other, now)),
             Through => {
-                self.open |= self.visits[other].through || self.inside(other, now);
+                self.open |=
+                    others().all(|other| self.visits[other].through || self.inside(other, now));
                 self.open
             }
         }
@@ -193,13 +197,22 @@ impl Gate {
         }
     }
 
-    // One of them died and comes back beside the other. True if that brings both
-    // to the far side.
-    fn died(&mut self, who: usize) -> bool {
-        self.visits[who] = Visit::default();
-        let all = self.rule == Through && !self.open && self.visits[1 - who].through;
+    // Someone who died comes back beside the others. Returns who can set it off if
+    // that leaves everybody on the far side.
+    fn settle(&mut self, present: Present) -> Option<usize> {
+        for (visit, _) in self
+            .visits
+            .iter_mut()
+            .zip(present)
+            .filter(|(_, here)| !here)
+        {
+            *visit = Visit::default();
+        }
+        let mut here = (0..PLAYERS).filter(|&who| present[who]);
+        let first = here.clone().next()?;
+        let all = self.rule == Through && !self.open && here.all(|who| self.visits[who].through);
         self.open |= all;
-        all
+        all.then_some(first)
     }
 }
 
@@ -213,7 +226,7 @@ pub(super) fn begin() {
 
 unsafe fn passes(trigger: Ptr, entity: Ptr, original: &AtomicUsize) -> bool {
     let stock: Passes = unsafe { std::mem::transmute(original.load(Ordering::Acquire)) };
-    unsafe { stock(trigger, entity) && (!session::coop_active() || both_there(trigger, entity)) }
+    unsafe { stock(trigger, entity) && (!session::coop_active() || all_there(trigger, entity)) }
 }
 
 unsafe extern "thiscall" fn multiple_passes(trigger: Ptr, entity: Ptr) -> bool {
@@ -229,13 +242,18 @@ unsafe fn present(slot: usize) -> Option<Ptr> {
     unsafe { player::connected(slot) }.filter(|&p| unsafe { player::alive(p) })
 }
 
-unsafe fn both_there(trigger: Ptr, entity: Ptr) -> bool {
+unsafe fn everyone() -> Present {
+    std::array::from_fn(|who| unsafe { present(HOST + who) }.is_some())
+}
+
+unsafe fn all_there(trigger: Ptr, entity: Ptr) -> bool {
     let id = unsafe { *trigger.byte_add(HAMMER_ID).cast::<i32>() };
     let Some(rule) = rule(unsafe { player::map() }.to_bytes(), id) else {
         return true;
     };
     let slot = unsafe { player::slot_of_entity(entity) };
-    if slot == 0 || unsafe { present(HOST + GUEST - slot) }.is_none() {
+    let here = unsafe { everyone() };
+    if slot == 0 || (0..PLAYERS).all(|who| who == slot - HOST || !here[who]) {
         return true;
     }
     let handle = unsafe { player::handle(trigger) };
@@ -252,17 +270,17 @@ unsafe fn both_there(trigger: Ptr, entity: Ptr) -> bool {
                 trigger: handle,
                 rule,
                 way: Way::new(corner(MINS), corner(MAXS), from),
-                visits: [Visit::default(); 2],
+                visits: [Visit::default(); PLAYERS],
                 open: false,
             });
-            log(&format!("together: trigger {id} waits for both"));
+            log(&format!("together: trigger {id} waits for everyone"));
             gates.len() - 1
         });
     let gate = &mut gates[index];
     let before = gate.open;
-    let passes = gate.touch(slot - HOST, Instant::now());
+    let passes = gate.touch(slot - HOST, here, Instant::now());
     if gate.open && !before {
-        log(&format!("together: both are through trigger {id}"));
+        log(&format!("together: everyone is through trigger {id}"));
     }
     passes
 }
@@ -276,14 +294,14 @@ pub(super) unsafe fn frame() {
             let Some(trigger) = (unsafe { player::from_handle(gate.trigger) }) else {
                 continue;
             };
-            for slot in [HOST, GUEST] {
-                let who = slot - HOST;
+            for slot in player::slots() {
                 if let Some(player) = unsafe { present(slot) } {
                     let at = unsafe { player::seen_from(trigger, player::origin(player)) };
-                    gate.left(who, at, now);
-                } else if gate.died(who) {
-                    due.push((gate.trigger, HOST + GUEST - slot));
+                    gate.left(slot - HOST, at, now);
                 }
+            }
+            if let Some(who) = gate.settle(unsafe { everyone() }) {
+                due.push((gate.trigger, HOST + who));
             }
         }
     }
@@ -298,7 +316,7 @@ pub(super) unsafe fn frame() {
 // For someone who has already gone through.
 unsafe fn set_off(trigger: Ptr, player: Ptr) {
     let Some(base) = player::server() else { return };
-    log("together: a trigger goes off without the other player");
+    log("together: a trigger goes off without someone");
     unsafe {
         let start: Touch = std::mem::transmute(method(trigger, START_TOUCH));
         let touch: Touch = std::mem::transmute(base + MULTI_TOUCH);
@@ -318,7 +336,7 @@ mod tests {
             trigger: 1,
             rule,
             way: Way::new([-3.0, -50.0, 0.0], [3.0, 50.0, 100.0], [-20.0, 30.0, 0.0]),
-            visits: [Visit::default(); 2],
+            visits: [Visit::default(); PLAYERS],
             open: false,
         }
     }
@@ -335,47 +353,53 @@ mod tests {
         assert_eq!(rule(b"infra_c7_m1_servicetunnel", 730), None);
     }
 
+    const TWO: Present = [true, true, false, false];
+    const FOUR: Present = [true; PLAYERS];
+    const FAR: Vector = [25.0, 0.0, 0.0];
+
     #[test]
-    fn goes_off_with_the_second_to_pass() {
+    fn goes_off_with_the_last_to_pass() {
         let (mut gate, now) = (gate(Through), Instant::now());
-        assert!(!gate.touch(0, now));
-        gate.left(0, [25.0, 0.0, 0.0], later(now));
-        assert!(gate.visits[0].through);
-        assert!(gate.touch(1, later(now)));
+        for who in [0, 2, 3] {
+            assert!(!gate.touch(who, FOUR, now));
+            gate.left(who, FAR, later(now));
+            assert!(gate.visits[who].through);
+            assert_eq!(gate.settle(FOUR), None);
+        }
+        assert!(gate.touch(1, FOUR, later(now)));
     }
 
     #[test]
     fn whoever_turned_back_has_not_passed() {
         let (mut gate, now) = (gate(Through), Instant::now());
-        assert!(!gate.touch(0, now));
+        assert!(!gate.touch(0, TWO, now));
         gate.left(0, [-25.0, 0.0, 0.0], later(now));
-        assert!(!gate.touch(1, later(now)));
+        assert!(!gate.touch(1, TWO, later(now)));
         // Neither has someone who comes back from the other side.
         let (after, end) = (later(later(now)), later(later(later(now))));
-        gate.left(1, [25.0, 0.0, 0.0], after);
+        gate.left(1, FAR, after);
         assert!(gate.visits[1].through);
-        assert!(!gate.touch(1, after));
+        assert!(!gate.touch(1, TWO, after));
         gate.left(1, [-25.0, 0.0, 0.0], end);
         assert!(!gate.visits[1].through);
     }
 
     #[test]
-    fn a_lift_waits_for_both_at_once() {
+    fn a_lift_waits_for_all_at_once() {
         let (mut gate, now) = (gate(Inside), Instant::now());
-        assert!(!gate.touch(0, now));
-        assert!(!gate.touch(1, later(now)));
-        assert!(gate.touch(0, later(now)));
+        assert!(!gate.touch(0, TWO, now));
+        assert!(!gate.touch(1, TWO, later(now)));
+        assert!(!gate.touch(0, FOUR, later(now)));
+        assert!(gate.touch(0, TWO, later(now)));
     }
 
     #[test]
-    fn death_brings_the_other_player_through() {
+    fn death_brings_the_others_through() {
         let (mut gate, now) = (gate(Through), Instant::now());
-        gate.touch(0, now);
-        gate.left(0, [25.0, 0.0, 0.0], later(now));
-        assert!(!gate.died(0));
-        gate.touch(0, now);
-        gate.left(0, [25.0, 0.0, 0.0], later(now));
-        assert!(gate.died(1));
-        assert!(!gate.died(1));
+        gate.touch(0, TWO, now);
+        gate.left(0, FAR, later(now));
+        assert_eq!(gate.settle(TWO), None);
+        assert_eq!(gate.settle([true, false, false, false]), Some(0));
+        assert_eq!(gate.settle([true, false, false, false]), None);
     }
 }

@@ -1,9 +1,9 @@
-//! Lets either player read a document. INFRA shows one through a camera that it
+//! Lets every player read a document. INFRA shows one through a camera that it
 //! gives to "the local player", which on a server is always the host: when the
 //! guest opened a note, the host saw it. A document also remembers only a single
 //! camera, so nobody else could open it in the meantime.
 
-use super::player::{self, GUEST, HOST};
+use super::player::{self, HOST, PLAYERS};
 use super::{Edit, cameras, climb, story};
 use crate::{Ptr, Text, command::method, console::log, session};
 use std::ffi::CStr;
@@ -122,9 +122,9 @@ pub(super) const EDITS: &[Edit] = &[
 // Who the game currently works for, if not the host.
 static ACTING: AtomicUsize = AtomicUsize::new(0);
 // The camera through which each player reads.
-static CAMERAS: Mutex<[u32; 2]> = Mutex::new([NONE; 2]);
+static CAMERAS: Mutex<[u32; PLAYERS]> = Mutex::new([NONE; PLAYERS]);
 // Since when someone looks at a document that they no longer have open.
-static STUCK: Mutex<[Option<Instant>; 2]> = Mutex::new([None; 2]);
+static STUCK: Mutex<[Option<Instant>; PLAYERS]> = Mutex::new([None; PLAYERS]);
 // A closing one takes a moment to turn its camera around.
 const STUCK_FOR: Duration = Duration::from_millis(500);
 
@@ -132,10 +132,10 @@ pub(crate) fn begin() {
     ACTING.store(0, Ordering::Release);
     climb::begin();
     if let Ok(mut cameras) = CAMERAS.lock() {
-        *cameras = [NONE; 2];
+        *cameras = [NONE; PLAYERS];
     }
     if let Ok(mut stuck) = STUCK.lock() {
-        *stuck = [None; 2];
+        *stuck = [None; PLAYERS];
     }
 }
 
@@ -217,8 +217,8 @@ unsafe fn find_camera(document: Ptr, player: Ptr, slot: usize) -> bool {
     let there = |camera: u32| unsafe { player::from_handle(camera) }.is_some();
     // A game saved with a document open brings its camera back.
     let found = unsafe { *field(document, CAMERA) };
-    let other = camera_of(HOST + GUEST - slot);
-    if !there(camera_of(slot)) && there(found) && found != other {
+    let taken = player::slots().any(|other| other != slot && camera_of(other) == found);
+    if !there(camera_of(slot)) && there(found) && !taken {
         set_camera(slot, found);
     }
     let camera = camera_of(slot);
@@ -234,7 +234,7 @@ unsafe fn find_camera(document: Ptr, player: Ptr, slot: usize) -> bool {
     false
 }
 
-// Closing with the partner's camera in the document would send that one back
+// Closing with someone else's camera in the document would send that one back
 // and leave this reader in front of it for good.
 unsafe extern "thiscall" fn close(document: Ptr, player: Ptr) {
     let original: Close = unsafe { std::mem::transmute(CLOSE_ORIGINAL.load(Ordering::Acquire)) };
@@ -287,8 +287,7 @@ unsafe fn reader(camera: Ptr) -> Option<Ptr> {
         return None;
     }
     let handle = unsafe { player::handle(camera) };
-    [HOST, GUEST]
-        .into_iter()
+    player::slots()
         .find(|&slot| camera_of(slot) == handle)
         .and_then(|slot| unsafe { player::in_slot(slot) })
         .or_else(|| unsafe { cameras::owner(camera) })

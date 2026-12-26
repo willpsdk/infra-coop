@@ -1,4 +1,4 @@
-use super::{Ptr, Quat, Vec3, field};
+use super::{Memory, Ptr, Quat, Vec3, field};
 use std::ffi::CStr;
 use std::sync::Mutex;
 use std::time::Instant;
@@ -7,12 +7,11 @@ use std::time::Instant;
 const DURATION: f32 = 0.3;
 
 struct Stance {
-    player: usize,
     progress: f32,
     updated: Instant,
 }
 
-static STANCE: Mutex<Option<Stance>> = Mutex::new(None);
+static STANCE: Mutex<Memory<Stance>> = Mutex::new(Memory::new());
 
 fn step(progress: f32, ducked: bool, seconds: f32) -> f32 {
     let change = seconds / DURATION;
@@ -26,22 +25,19 @@ pub(super) fn smooth(t: f32) -> f32 {
 // The duck flag flips in one tick. Returns how far the partner has crouched.
 pub(super) fn ease(player: usize, ducked: bool) -> f32 {
     let now = Instant::now();
-    let Ok(mut slot) = STANCE.lock() else {
+    let Ok(mut stances) = STANCE.lock() else {
         return f32::from(u8::from(ducked));
     };
-    let progress = match slot.as_ref() {
-        Some(last) if last.player == player => {
+    let progress = match stances.take(player) {
+        Some(last) => {
             let seconds = now.duration_since(last.updated).as_secs_f32();
             step(last.progress, ducked, seconds)
         }
         // First sight of this player, there is nothing to blend from.
-        _ => f32::from(u8::from(ducked)),
+        None => f32::from(u8::from(ducked)),
     };
-    *slot = Some(Stance {
-        player,
-        progress,
-        updated: now,
-    });
+    let updated = now;
+    stances.keep(player, Stance { progress, updated });
     smooth(progress)
 }
 
@@ -112,6 +108,15 @@ mod tests {
         }
         assert_eq!(progress, 1.0);
         assert_eq!(step(progress, false, 10.0), 0.0);
+    }
+
+    #[test]
+    fn everyone_crouches_on_their_own() {
+        for _ in 0..3 {
+            for player in 1..4 {
+                assert_eq!(ease(player, player == 2), f32::from(u8::from(player == 2)));
+            }
+        }
     }
 
     #[test]

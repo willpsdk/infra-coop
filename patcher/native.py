@@ -11,6 +11,10 @@ TARGET = "i686-pc-windows-msvc"
 # The co-op pages of the main menu, next to the game's own screens.
 PAGES = ROOT.parent / "assets" / "menu"
 SCREENS = "infra/scripts/screens/"
+# The walkie-talkie's models, materials and screen, by their place in the game.
+WALKIE = ROOT.parent / "assets" / "walkie"
+# Where the mod remembers which microphone the player chose.
+MICROPHONE = "infra/cfg/infra_mp_microphone.txt"
 # Epic's own library, unchanged, and what it needs to know about the product.
 EPIC = ROOT.parent / "assets" / "epic"
 EPIC_LIBRARY = "EOSSDK-Win32-Shipping.dll"
@@ -30,6 +34,12 @@ def build():
 def page_files(game, remove):
     return {Path(game.path(SCREENS + page.name)): None if remove else page.read_bytes()
             for page in sorted(PAGES.glob("infra_mp_*.res"))}
+
+
+def walkie_files(game, remove):
+    return {Path(game.path("infra/" + file.relative_to(WALKIE).as_posix())):
+            None if remove else file.read_bytes()
+            for file in sorted(WALKIE.rglob("*")) if file.is_file()}
 
 
 def has_secret(settings):
@@ -70,9 +80,10 @@ def plugin_files(game, remove):
     if dll.exists() and b"INFRA Multiplayer 0.1." not in dll.read_bytes():
         raise ValueError(f"Unrecognized plugin DLL: {dll}")
     if remove:
-        return {vdf: None, dll: None, **page_files(game, True), **epic_files(game, True)}
+        return {vdf: None, dll: None, **page_files(game, True), **walkie_files(game, True),
+                **epic_files(game, True), Path(game.path(MICROPHONE)): None}
     return {dll: build(), vdf: manifest, **page_files(game, False),
-            **epic_files(game, False)}
+            **walkie_files(game, False), **epic_files(game, False)}
 
 
 def installed(game):

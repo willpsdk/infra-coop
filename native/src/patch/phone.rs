@@ -1,7 +1,7 @@
 //! The pause menu on the phone. Only the host can save and load a co-op game,
 //! so the guest's buttons for it are off. They would start a game of their own.
 
-use super::{Edit, menu, restore::retry, story};
+use super::{Edit, menu, radio, restore::retry, story};
 use crate::{Ptr, Text, session};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -63,7 +63,7 @@ unsafe extern "thiscall" fn command(this: Ptr, command: Text) {
 unsafe extern "thiscall" fn load(this: Ptr, file: Text, path: Text, keys: Ptr, when: Ptr) {
     DONE.store(0, Ordering::Release);
     let original: menu::LoadSettings = unsafe { std::mem::transmute(LOAD.load(Ordering::Acquire)) };
-    unsafe { original(this, file, path, keys, when) };
+    unsafe { radio::screen::load_settings(original, this, file, path, keys, when) };
 }
 
 unsafe extern "thiscall" fn think(this: Ptr) {

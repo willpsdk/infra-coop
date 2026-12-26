@@ -15,6 +15,7 @@ pub(crate) const INVALID_USER: Code = 3;
 pub(crate) const NOT_FOUND: Code = 18;
 pub(crate) const DUPLICATE: Code = 24;
 pub(crate) const ALREADY_IN_LOBBY: Code = 9002;
+pub(crate) const FULL: Code = 9004;
 pub(crate) const DEVICE_ID: i32 = 10;
 pub(crate) const TEXT_ATTRIBUTE: i32 = 3;
 pub(crate) const NO_OVERLAY: u64 = 2;
@@ -47,7 +48,32 @@ pub(crate) struct Platform {
     pub flags: u64,
     pub cache: Text,
     pub tick_budget: u32,
-    pub rest: [Ptr; 4],
+    pub voice: *const VoiceOptions,
+    pub rest: [Ptr; 3],
+}
+
+#[repr(C)]
+pub(crate) struct VoiceOptions {
+    pub version: i32,
+    pub windows: *const WindowsVoice,
+    pub in_background: i32,
+    pub reserved: Ptr,
+}
+
+#[repr(C)]
+pub(crate) struct WindowsVoice {
+    pub version: i32,
+    pub library: Text,
+}
+
+#[repr(C)]
+pub(crate) struct LocalVoice {
+    pub version: i32,
+    pub flags: u32,
+    pub manual_input: i32,
+    pub manual_output: i32,
+    pub starts_muted: i32,
+    pub reserved: Ptr,
 }
 
 #[repr(C)]
@@ -102,7 +128,7 @@ pub(crate) struct CreateLobby {
     pub bucket: Text,
     pub no_host_migration: i32,
     pub voice: i32,
-    pub voice_options: Ptr,
+    pub voice_options: *const LocalVoice,
     pub lobby: Text,
     pub join_by_id: i32,
     pub rejoin_needs_invite: i32,
@@ -118,7 +144,7 @@ pub(crate) struct JoinLobby {
     pub lobby: Text,
     pub me: User,
     pub presence: i32,
-    pub voice_options: Ptr,
+    pub voice_options: *const LocalVoice,
     pub no_crossplay: i32,
     pub voice_join: i32,
 }
@@ -174,6 +200,41 @@ pub(crate) struct Receive {
     pub channel: *const u8,
 }
 
+// Samples of a voice, one after another for each channel.
+#[repr(C)]
+pub(crate) struct Buffer {
+    pub version: i32,
+    pub samples: *mut i16,
+    pub count: u32,
+    pub rate: u32,
+    pub channels: u32,
+}
+
+#[repr(C)]
+pub(crate) struct SendVoice {
+    pub version: i32,
+    pub me: User,
+    pub room: Text,
+    pub buffer: *const Buffer,
+}
+
+#[repr(C)]
+pub(crate) struct BeforeRender {
+    pub version: i32,
+    pub me: User,
+    pub room: Text,
+    pub unmixed: i32,
+}
+
+#[repr(C)]
+pub(crate) struct Heard {
+    pub data: Ptr,
+    pub me: User,
+    pub room: Text,
+    pub buffer: *const Buffer,
+    pub from: User,
+}
+
 // Every answer starts with these two, and `subject` where there is one.
 #[repr(C)]
 pub(crate) struct Answer {
@@ -201,6 +262,7 @@ const _: () = assert!(size_of::<Send>() == 40);
 
 pub(crate) type Done = unsafe extern "system" fn(*const Answer);
 pub(crate) type Asked = unsafe extern "system" fn(*const Request);
+pub(crate) type Hear = unsafe extern "system" fn(*const Heard);
 
 unsafe extern "system" {
     fn LoadLibraryW(path: *const u16) -> Ptr;
@@ -285,4 +347,13 @@ functions! {
     accept = "EOS_P2P_AcceptConnection"(Ptr, *const Peer) -> Code;
     close = "EOS_P2P_CloseConnection"(Ptr, *const Peer) -> Code;
     on_request = "EOS_P2P_AddNotifyPeerConnectionRequest"(Ptr, *const Two<User, *const Socket>, Ptr, Asked) -> u64;
+    voice = "EOS_Platform_GetRTCInterface"(Ptr) -> Ptr;
+    audio = "EOS_RTC_GetAudioInterface"(Ptr) -> Ptr;
+    voice_setting = "EOS_RTC_SetSetting"(Ptr, *const Two<Text, Text>) -> Code;
+    voice_room = "EOS_Lobby_GetRTCRoomName"(Ptr, *const Two<Text, User>, *mut c_char, *mut u32) -> Code;
+    voice_on = "EOS_Lobby_IsRTCRoomConnected"(Ptr, *const Two<Text, User>, *mut i32) -> Code;
+    on_voice = "EOS_RTCAudio_AddNotifyAudioBeforeRender"(Ptr, *const BeforeRender, Ptr, Hear) -> u64;
+    // The number of the notification has eight bytes.
+    off_voice = "EOS_RTCAudio_RemoveNotifyAudioBeforeRender"(Ptr, u32, u32);
+    say = "EOS_RTCAudio_SendAudio"(Ptr, *const SendVoice) -> Code;
 }

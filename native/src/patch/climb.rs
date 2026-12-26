@@ -1,10 +1,10 @@
-//! Climbing and the boat for two. When someone climbs a ledge or gets in or out of
+//! Climbing and the boat for several. When someone climbs a ledge or gets in or out of
 //! the boat, the game moves them with a camera it makes on the spot. It gave that
 //! camera to "the local player", which is always the host, and it finds the parts
 //! of a climb by name, so two climbs at once got mixed up.
 
 use super::Edit;
-use super::player::{self, HOST, Vector};
+use super::player::{self, HOST, PLAYERS, Vector};
 use super::{cameras, held, reading, team};
 use crate::{Ptr, Text, session};
 use std::ffi::CStr;
@@ -21,18 +21,29 @@ const INPUT: usize = 0x18;
 
 const CAMERA: &CStr = c"player_climb_viewcontrol";
 const END: &CStr = c"player_climb_viewcontrolDestination";
-const CAMERAS: [&CStr; 2] = [c"player_climb_viewcontrol_1", c"player_climb_viewcontrol_2"];
-const ENDS: [&CStr; 2] = [
+const CAMERAS: [&CStr; PLAYERS] = [
+    c"player_climb_viewcontrol_1",
+    c"player_climb_viewcontrol_2",
+    c"player_climb_viewcontrol_3",
+    c"player_climb_viewcontrol_4",
+];
+const ENDS: [&CStr; PLAYERS] = [
     c"player_climb_viewcontrolDestination_1",
     c"player_climb_viewcontrolDestination_2",
+    c"player_climb_viewcontrolDestination_3",
+    c"player_climb_viewcontrolDestination_4",
 ];
-const KILL_CAMERA: [&CStr; 2] = [
+const KILL_CAMERA: [&CStr; PLAYERS] = [
     c"OnEndFollow player_climb_viewcontrol_1:Kill:0:0:-1",
     c"OnEndFollow player_climb_viewcontrol_2:Kill:0:0:-1",
+    c"OnEndFollow player_climb_viewcontrol_3:Kill:0:0:-1",
+    c"OnEndFollow player_climb_viewcontrol_4:Kill:0:0:-1",
 ];
-const KILL_END: [&CStr; 2] = [
+const KILL_END: [&CStr; PLAYERS] = [
     c"OnEndFollow player_climb_viewcontrolDestination_1:Kill:0:0:-1",
     c"OnEndFollow player_climb_viewcontrolDestination_2:Kill:0:0:-1",
+    c"OnEndFollow player_climb_viewcontrolDestination_3:Kill:0:0:-1",
+    c"OnEndFollow player_climb_viewcontrolDestination_4:Kill:0:0:-1",
 ];
 
 type Plain = unsafe extern "thiscall" fn(Ptr);

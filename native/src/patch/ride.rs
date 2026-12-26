@@ -1,10 +1,10 @@
-//! Rides for two. On the metro and the raft a player really stands in a still
+//! Rides for several. On the metro and the raft a player really stands in a still
 //! copy of the cabin, while a `point_viewproxy` shows them the moving one. It has
-//! room for one player, so the partner was left behind on the track. Here every
-//! one of them gets a twin for the guest. The twin has the same name, so what a
-//! map tells the one reaches the other as well.
+//! room for one player, so everyone else was left behind on the track. Here every
+//! one of them gets a twin for each guest. The twins have the same name, so what a
+//! map tells the one reaches the others as well.
 
-use super::player::{self, GUEST, HOST};
+use super::player::{self, HOST, PLAYERS};
 use super::{Edit, cameras, held, reading, team};
 use crate::{Ptr, command::method, console::log, session};
 use std::sync::Mutex;
@@ -21,12 +21,13 @@ const INPUT: usize = 0x18;
 const PLAYER: usize = 0x360;
 const SETTINGS: [std::ops::Range<usize>; 3] = [0x364..0x374, 0x378..0x38C, 0x394..0x395];
 const SPAWNFLAGS: usize = 0x2FC;
-// Marks the twin, also in a saved game.
+// Marks a twin, also in a saved game.
 const TARGET: usize = 0xB4;
-// Networked, so that the partner's game knows whose view it is.
+// Networked, so that the others' games know whose view it is.
 const OWNER: usize = 0x144;
 const SET_OWNER: usize = 18;
-const TWIN: &std::ffi::CStr = c"infra_mp_twin";
+const TWINS: [&std::ffi::CStr; PLAYERS - HOST] =
+    [c"infra_mp_twin", c"infra_mp_twin_3", c"infra_mp_twin_4"];
 // The raft leaves with the first to step on it, and there is no other way on.
 const TOGETHER: &[u8] = b"raft_viewproxy";
 // A still cabin is no larger than this, and far from everything else.
@@ -43,15 +44,15 @@ enum Order {
 }
 
 struct Rides {
-    // By handle, the host's and the guest's.
-    pairs: Vec<[u32; 2]>,
+    // By handle, one for each player.
+    sets: Vec<[u32; PLAYERS]>,
     found: bool,
     // What a map asked for before the host was in.
     early: Vec<(u32, Order)>,
 }
 
 static RIDES: Mutex<Rides> = Mutex::new(Rides {
-    pairs: Vec::new(),
+    sets: Vec::new(),
     found: false,
     early: Vec::new(),
 });
@@ -87,7 +88,7 @@ pub(super) const EDITS: &[Edit] = &[
 pub(super) fn begin() {
     if let Ok(mut rides) = RIDES.lock() {
         *rides = Rides {
-            pairs: Vec::new(),
+            sets: Vec::new(),
             found: false,
             early: Vec::new(),
         };
@@ -110,8 +111,13 @@ unsafe extern "thiscall" fn on_offset(this: Ptr, data: *mut Ptr) {
     unsafe { obey(this, data, Order::Offset) };
 }
 
-unsafe fn is_twin(entity: Ptr) -> bool {
-    unsafe { player::text_at(entity, TARGET) == TWIN }
+// Which player it is for.
+unsafe fn slot_of(entity: Ptr) -> usize {
+    let mark = unsafe { player::text_at(entity, TARGET) };
+    TWINS
+        .iter()
+        .position(|&twin| twin == mark)
+        .map_or(HOST, |guest| HOST + 1 + guest)
 }
 
 unsafe fn riding(entity: Ptr, player: Ptr) -> bool {
@@ -122,11 +128,7 @@ unsafe fn obey(this: Ptr, data: *mut Ptr, order: Order) {
     if !session::coop_active() {
         return unsafe { run(this, data, order) };
     }
-    let slot = if unsafe { is_twin(this) } {
-        GUEST
-    } else {
-        HOST
-    };
+    let slot = unsafe { slot_of(this) };
     let Some(player) = (unsafe { player::connected(slot) }) else {
         if slot == HOST
             && let Ok(mut rides) = RIDES.lock()
@@ -135,7 +137,7 @@ unsafe fn obey(this: Ptr, data: *mut Ptr, order: Order) {
         }
         return;
     };
-    // Whoever set it off, or both when the story did.
+    // Whoever set it off, or everyone when the story did.
     let by = unsafe { player::slot_of_entity(*data) };
     let starts = matches!(order, Order::Enable | Order::Offset);
     if by != 0 && by != slot || unsafe { riding(this, player) } == starts {
@@ -146,11 +148,13 @@ unsafe fn obey(this: Ptr, data: *mut Ptr, order: Order) {
         && unsafe { player::name(this) }
             .to_bytes()
             .eq_ignore_ascii_case(TOGETHER)
-        && let Some(partner) = unsafe { player::connected(HOST + GUEST - slot) }
-        && unsafe { player::alive(partner) }
     {
-        // Their own ride begins once they are there.
-        unsafe { team::stand_beside(partner, player) };
+        for (_, other) in unsafe { player::others(slot) } {
+            // Their own ride begins once they are there.
+            if unsafe { player::alive(other) && cameras::own_eyes(other) } {
+                unsafe { team::stand_beside(other, player) };
+            }
+        }
     }
 }
 
@@ -182,7 +186,7 @@ unsafe fn begin_ride(this: Ptr, player: Ptr, order: Order) {
     unsafe { act(this, player, data.as_mut_ptr(), order) };
 }
 
-unsafe fn twin_of(original: Ptr) -> Option<Ptr> {
+unsafe fn twin_of(original: Ptr, mark: &std::ffi::CStr) -> Option<Ptr> {
     unsafe {
         let flags = std::ffi::CString::new(
             original
@@ -195,7 +199,7 @@ unsafe fn twin_of(original: Ptr) -> Option<Ptr> {
             c"point_viewproxy",
             &[
                 (c"targetname", player::name(original)),
-                (c"target", TWIN),
+                (c"target", mark),
                 (c"spawnflags", &flags.ok()?),
             ],
         )?;
@@ -207,19 +211,26 @@ unsafe fn twin_of(original: Ptr) -> Option<Ptr> {
     }
 }
 
-// Every ride of this map, with its twin. A saved game may have brought one.
-unsafe fn find(base: usize) -> Vec<[u32; 2]> {
+// Every ride of this map, with its twins. A saved game may have brought some.
+unsafe fn find(base: usize) -> Vec<[u32; PLAYERS]> {
     let (twins, originals): (Vec<Ptr>, Vec<Ptr>) = unsafe { held::entities(base) }
         .into_iter()
         .filter(|&entity| unsafe { *entity.cast::<usize>() } == base + METHODS)
-        .partition(|&entity| unsafe { is_twin(entity) });
+        .partition(|&entity| unsafe { slot_of(entity) } != HOST);
     originals
         .into_iter()
         .filter_map(|original| unsafe {
             let name = player::name(original);
-            let twin = twins.iter().copied().find(|&t| player::name(t) == name);
-            let twin = twin.or_else(|| twin_of(original))?;
-            Some([player::handle(original), player::handle(twin)])
+            let mut set = [player::handle(original); PLAYERS];
+            for (slot, mark) in (HOST + 1..).zip(TWINS) {
+                let twin = twins
+                    .iter()
+                    .copied()
+                    .find(|&twin| player::name(twin) == name && slot_of(twin) == slot);
+                let twin = twin.or_else(|| twin_of(original, mark))?;
+                set[slot - HOST] = player::handle(twin);
+            }
+            Some(set)
         })
         .collect()
 }
@@ -229,7 +240,7 @@ pub(super) unsafe fn aboard(slot: usize) -> bool {
     let Ok(rides) = RIDES.lock() else {
         return false;
     };
-    let mut own = rides.pairs.iter().filter_map(|pair| pair.get(slot - 1));
+    let mut own = rides.sets.iter().filter_map(|set| set.get(slot - 1));
     unsafe { player::connected(slot) }
         .is_some_and(|player| own.any(|&ride| unsafe { cameras::view(player) } == ride))
 }
@@ -250,15 +261,15 @@ pub(super) unsafe fn frame(host: Ptr) {
         return;
     };
     if !found {
-        let pairs = unsafe { find(base) };
+        let sets = unsafe { find(base) };
         if let Ok(mut rides) = RIDES.lock() {
-            rides.pairs = pairs;
+            rides.sets = sets;
             rides.found = true;
         }
     }
-    let (pairs, early) = match RIDES.lock() {
-        Ok(rides) if rides.pairs.is_empty() => return,
-        Ok(mut rides) => (rides.pairs.clone(), std::mem::take(&mut rides.early)),
+    let (sets, early) = match RIDES.lock() {
+        Ok(rides) if rides.sets.is_empty() => return,
+        Ok(mut rides) => (rides.sets.clone(), std::mem::take(&mut rides.early)),
         Err(_) => return,
     };
     for (ride, order) in early {
@@ -266,31 +277,31 @@ pub(super) unsafe fn frame(host: Ptr) {
             unsafe { begin_ride(ride, host, order) };
         }
     }
-    let guest = unsafe { player::connected(GUEST) };
-    for pair in pairs {
-        let [Some(hosts), Some(guests)] = pair.map(|ride| unsafe { player::from_handle(ride) })
-        else {
+    for set in sets {
+        let rides = set.map(|ride| unsafe { player::from_handle(ride) });
+        for (slot, ride) in player::slots().zip(rides) {
+            if let Some(ride) = ride {
+                unsafe { show_owner(ride, player::connected(slot)) };
+            }
+        }
+        let own = |slot: usize| rides[slot - HOST];
+        let is_riding =
+            |slot, player| own(slot).is_some_and(|ride| unsafe { riding(ride, player) });
+        let everyone: Vec<_> = unsafe { player::everyone() }.collect();
+        let Some(&(_, rider)) = everyone.iter().find(|&&(slot, p)| is_riding(slot, p)) else {
             continue;
         };
-        unsafe {
-            show_owner(hosts, Some(host));
-            show_owner(guests, guest);
-        }
-        let Some(guest) = guest else { continue };
         // Someone who came in by a new level, a respawn or a rejoin.
-        let (ride, player, partner) = match unsafe { (riding(hosts, host), riding(guests, guest)) }
-        {
-            (true, false) => (guests, guest, host),
-            (false, true) => (hosts, host, guest),
-            _ => continue,
-        };
-        if unsafe { player::alive(player) }
-            && unsafe { cameras::own_eyes(player) }
-            && team::distance(&unsafe { player::origin(player) }, &unsafe {
-                player::origin(partner)
-            }) < CABIN
-        {
-            unsafe { begin_ride(ride, player, Order::Enable) };
+        for &(slot, player) in everyone.iter().filter(|&&(slot, p)| !is_riding(slot, p)) {
+            let away = team::distance(&unsafe { player::origin(player) }, &unsafe {
+                player::origin(rider)
+            });
+            if let Some(ride) = own(slot)
+                && away < CABIN
+                && unsafe { player::alive(player) && cameras::own_eyes(player) }
+            {
+                unsafe { begin_ride(ride, player, Order::Enable) };
+            }
         }
     }
 }

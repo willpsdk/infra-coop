@@ -75,7 +75,8 @@ function Install-Mod($root) {
 
 function Uninstall-Mod($root) {
     $target = Join-Path $root 'infra'
-    foreach ($path in $files) {
+    # The mod writes the last one itself, when a microphone is chosen.
+    foreach ($path in @($files) + 'cfg\infra_mp_microphone.txt') {
         $to = Join-Path $target $path
         if (Test-Path -LiteralPath $to) { Remove-Item -LiteralPath $to -Force }
     }
@@ -132,7 +133,7 @@ try {
     Say 'Installed.' Green
     Write-Host ''
     Say 'Start INFRA from Steam, then choose Play > Multiplayer.' White
-    Say 'Your partner has to install this same version.'
+    Say 'Everyone you play with has to install this same version.'
 
     $other = $tested.Keys | Where-Object {
         (Get-FileHash -LiteralPath (Join-Path $Game $_) -Algorithm MD5).Hash -ne $tested[$_]

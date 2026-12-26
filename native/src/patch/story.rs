@@ -1,9 +1,9 @@
-//! Keeps the campaign's own logic working with two players in the level. It was
+//! Keeps the campaign's own logic working with several players in the level. It was
 //! made for one: `!player` is always the host, and a trigger or an area portal
 //! assumes that nobody stays behind on the other side.
 
-use super::player::{self, GUEST, HOST};
-use super::{Edit, cameras, held, reading, ride, seat, together};
+use super::player::{self, HOST};
+use super::{Edit, cameras, held, lost, reading, ride, seat, together};
 use crate::{Ptr, Text, console::log, session};
 use std::ffi::CStr;
 use std::sync::Mutex;
@@ -147,6 +147,7 @@ pub(crate) fn begin() {
     ride::begin();
     together::begin();
     seat::begin();
+    lost::begin();
     SKIP.store(false, Ordering::Release);
     if let Ok(mut wishes) = WISHES.lock() {
         wishes.clear();
@@ -250,13 +251,11 @@ unsafe fn grant_wishes(host: Ptr) {
     }
 }
 
-fn both() -> impl Iterator<Item = Ptr> {
-    [HOST, GUEST]
-        .into_iter()
-        .filter_map(|slot| unsafe { player::connected(slot) })
+fn everyone() -> impl Iterator<Item = Ptr> {
+    unsafe { player::everyone() }.map(|(_, player)| player)
 }
 
-// `!player` moves whoever set the teleport off, or both when the story did.
+// `!player` moves whoever set the teleport off, or everyone when the story did.
 unsafe fn move_players(this: Ptr, data: *mut Ptr, original: &AtomicUsize) {
     let run: Input = unsafe { std::mem::transmute(original.load(Ordering::Acquire)) };
     let target = unsafe { this.byte_add(TARGET).cast::<Text>() };
@@ -272,7 +271,7 @@ unsafe fn move_players(this: Ptr, data: *mut Ptr, original: &AtomicUsize) {
     let activator = unsafe { *data };
     let alone = unsafe { player::slot_of_entity(activator) } != 0;
     unsafe { *target = c"!activator".as_ptr() };
-    for player in both().filter(|&p| !alone || p == activator) {
+    for player in everyone().filter(|&p| !alone || p == activator) {
         unsafe {
             *data = player;
             run(this, data);
@@ -298,7 +297,7 @@ unsafe extern "thiscall" fn teleport_back(this: Ptr, data: *mut Ptr) {
     unsafe { move_players(this, data, &BACK_ORIGINAL) };
 }
 
-// Whether the other player stands in this trigger too.
+// Whether another player stands in this trigger too.
 unsafe fn partner_inside(trigger: Ptr, entity: Ptr) -> bool {
     if !session::coop_active() || unsafe { player::slot_of_entity(entity) } == 0 {
         return false;
@@ -312,14 +311,14 @@ unsafe fn partner_inside(trigger: Ptr, entity: Ptr) -> bool {
         return false;
     }
     let inside = unsafe { std::slice::from_raw_parts(list, count) };
-    both()
+    everyone()
         .filter(|&p| p != entity && unsafe { player::alive(p) })
         .any(|p| inside.contains(&unsafe { player::handle(p) }))
 }
 
-// The two count as one: a trigger reports the first to enter and the last to
-// leave. Otherwise the second would restart what the first set off, and one
-// leaving would end it for the other.
+// They count as one: a trigger reports the first to enter and the last to
+// leave. Otherwise the next would restart what the first set off, and one
+// leaving would end it for the others.
 unsafe fn touch(trigger: Ptr, entity: Ptr, output: usize, original: &AtomicUsize) {
     let run: Touch = unsafe { std::mem::transmute(original.load(Ordering::Acquire)) };
     if !unsafe { partner_inside(trigger, entity) } {
@@ -374,13 +373,16 @@ pub(crate) fn frame() {
     }
     unsafe { ride::frame(host) };
     unsafe { together::frame() };
-    unsafe { upgrade_light(host) };
-    let Some(guest) = (unsafe { player::connected(GUEST) }) else {
-        return;
-    };
-    unsafe { upgrade_light(guest) };
-    unsafe { seat::frame(host, guest) };
-    unsafe { cameras::frame(host, guest) };
+    for player in everyone() {
+        unsafe { upgrade_light(player) };
+    }
+    let guests: Vec<_> = unsafe { player::others(HOST) }.collect();
+    for &(slot, guest) in &guests {
+        unsafe { seat::frame(host, slot, guest) };
+    }
+    if !guests.is_empty() {
+        unsafe { cameras::frame(host) };
+    }
 }
 
 // From chapter 9 on every map upgrades the flashlight of `!player` as it starts.

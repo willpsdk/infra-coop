@@ -1,3 +1,4 @@
+use super::player::PLAYERS;
 use super::{Edit, engine_base};
 use crate::{CStr, Ptr, Text, checkpoint, console::log, session};
 use std::sync::Mutex;
@@ -5,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 pub(super) mod join;
+pub(super) mod places;
 mod recipients;
 pub(crate) mod retry;
 mod view;
@@ -58,6 +60,8 @@ static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static LOAD: AtomicUsize = AtomicUsize::new(0);
 static LIMIT: AtomicUsize = AtomicUsize::new(0);
 type Load = unsafe extern "thiscall" fn(Ptr, Text, u32, u32) -> bool;
+// CBaseServer: how many it could ever have, from the game's GetPlayerLimits.
+const MOST: usize = 0x228;
 type SetLimit = unsafe extern "thiscall" fn(Ptr, i32);
 
 fn hook() -> usize {
@@ -122,14 +126,17 @@ unsafe extern "thiscall" fn load_game(this: Ptr, name: Text, tools: u32, quick: 
 
 unsafe extern "thiscall" fn set_limit(server: Ptr, requested: i32) {
     let original: SetLimit = unsafe { std::mem::transmute(LIMIT.load(Ordering::Acquire)) };
+    // The game itself knows co-op for two at most.
+    unsafe { server.byte_add(MOST).cast::<i32>().write(PLAYERS as i32) };
     let loading = STATE
         .lock()
         .is_ok_and(|state| matches!(*state, Restore::Loading));
-    if loading && requested == 1 {
+    // A new co-op map asks for two, a restored game only for the host.
+    if requested == 2 || loading && requested == 1 {
         // Host_NewGame copies members/numSlots here before calling SetMaxClients.
-        unsafe { server.byte_add(0x180).cast::<i32>().write(2) };
-        log("checkpoint: opening a second slot for the restored game");
-        unsafe { original(server, 2) };
+        unsafe { server.byte_add(0x180).cast::<i32>().write(PLAYERS as i32) };
+        log(&format!("session: opening {PLAYERS} places"));
+        unsafe { original(server, PLAYERS as i32) };
     } else {
         unsafe { original(server, requested) };
     }
@@ -162,7 +169,7 @@ fn recent_shutdown(limit: Duration) -> bool {
 // The host connects to the new map next, however long that took to load.
 pub(crate) fn activate(max: i32) {
     if let Ok(mut state) = STATE.lock() {
-        *state = if max == 2 {
+        *state = if session::is_coop(max) {
             Restore::Connecting(Instant::now())
         } else {
             Restore::Idle

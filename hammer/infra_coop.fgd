@@ -1,0 +1,10 @@
+// Where each player appears in a co-op map. Keep one info_player_start as well:
+// the game itself needs it.
+
+@PointClass base(PlayerClass, Angles) color(0 160 255) studio("models/editor/playerstart.mdl") = info_player_start_1 : "Co-op: where player 1, the host, appears and respawns" []
+
+@PointClass base(PlayerClass, Angles) color(255 140 0) studio("models/editor/playerstart.mdl") = info_player_start_2 : "Co-op: where player 2, the guest, appears and respawns" []
+
+@PointClass base(PlayerClass, Angles) color(60 200 90) studio("models/editor/playerstart.mdl") = info_player_start_3 : "Co-op: where player 3 appears and respawns" []
+
+@PointClass base(PlayerClass, Angles) color(200 80 220) studio("models/editor/playerstart.mdl") = info_player_start_4 : "Co-op: where player 4 appears and respawns" []

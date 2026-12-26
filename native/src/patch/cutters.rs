@@ -1,11 +1,11 @@
 use super::{Edit, aboard};
-use crate::patch::player::{self, GUEST, HOST};
+use crate::patch::player;
 use crate::{Ptr, Text, console::log};
 use std::ffi::CStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 // The campaign has no bolt cutter item. Picking them up unlocks a button on the
-// chain for everyone. Remember who took them and keep it locked for the other.
+// chain for everyone. Remember who took them and keep it locked for the others.
 struct Cutters {
     map: &'static CStr,
     // Saved with the game, so the owner survives a reload.
@@ -115,8 +115,8 @@ unsafe fn set_owner(name: &CStr, slot: usize) {
 
 // The chain stays shut only while its owner is there to open it.
 fn denied(owner: usize, user: usize, owner_present: bool) -> bool {
-    (HOST..=GUEST).contains(&owner)
-        && (HOST..=GUEST).contains(&user)
+    player::slots().contains(&owner)
+        && player::slots().contains(&user)
         && owner != user
         && owner_present
 }
@@ -140,7 +140,7 @@ unsafe fn pressed(button: Ptr, user: Ptr, lock: Option<usize>, press: impl FnOnc
             let before = unsafe { locked.replace(1) };
             press();
             unsafe { locked.write(before) };
-            log("cutters: the other player has them");
+            log("cutters: another player has them");
             return;
         }
     }
@@ -181,6 +181,8 @@ unsafe extern "thiscall" fn use_base(this: Ptr, user: Ptr, caller: Ptr, kind: i3
 #[cfg(test)]
 mod tests {
     use super::*;
+    const HOST: usize = 1;
+    const GUEST: usize = 4;
 
     #[test]
     fn only_the_owner_cuts_while_present() {
