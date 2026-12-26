@@ -24,3 +24,11 @@ INFRA is made by Loiste Interactive. Mark's player model is converted from
 "Mark Assets" by Zuntti. The license in this repository covers the code, not INFRA or
 Mark's model.
 
+# AI USAGE DISCALMER
+
+AI was used in this project, we had to. Otherwise it would take years to get basic features out to you! We are fans of this game and want the best for its community, not some half-arsed mod with nothing working.
+Below is what wasn't made with AI and has been written by a human!
+
+- SteamP2P networking implementation
+- Radio Implementation
+- Mark's Hand poses for player representation!
