@@ -28,7 +28,6 @@ const OWNER: usize = 0x144;
 const SET_OWNER: usize = 18;
 const TWINS: [&std::ffi::CStr; PLAYERS - HOST] =
     [c"infra_mp_twin", c"infra_mp_twin_3", c"infra_mp_twin_4"];
-// The raft leaves with the first to step on it, and there is no other way on.
 const TOGETHER: &[u8] = b"raft_viewproxy";
 // A still cabin is no larger than this, and far from everything else.
 const CABIN: f32 = 200.0;
@@ -143,19 +142,36 @@ unsafe fn obey(this: Ptr, data: *mut Ptr, order: Order) {
     if by != 0 && by != slot || unsafe { riding(this, player) } == starts {
         return;
     }
+    let from = unsafe { player::origin(player) };
     unsafe { act(this, player, data, order) };
-    if order == Order::Offset
-        && unsafe { player::name(this) }
-            .to_bytes()
-            .eq_ignore_ascii_case(TOGETHER)
-    {
-        for (_, other) in unsafe { player::others(slot) } {
-            // Their own ride begins once they are there.
-            if unsafe { player::alive(other) && cameras::own_eyes(other) } {
-                unsafe { team::stand_beside(other, player) };
-            }
+    if !starts {
+        return;
+    }
+    for (other_slot, other) in unsafe { player::others(slot) } {
+        let near = team::distance(&unsafe { player::origin(other) }, &from) < CABIN;
+        if near
+            && unsafe { player::alive(other) && cameras::own_eyes(other) }
+            && let Some(ride) = unsafe { ride_of(this, other_slot) }
+        {
+            unsafe { begin_ride(ride, other, order) };
         }
     }
+    let raft = unsafe { player::name(this) }
+        .to_bytes()
+        .eq_ignore_ascii_case(TOGETHER);
+    if raft && order == Order::Offset {
+        team::request_save();
+    }
+}
+
+unsafe fn ride_of(ride: Ptr, slot: usize) -> Option<Ptr> {
+    let handle = unsafe { player::handle(ride) };
+    let own = {
+        let rides = RIDES.lock().ok()?;
+        let set = rides.sets.iter().find(|set| set.contains(&handle))?;
+        *set.get(slot - HOST)?
+    };
+    unsafe { player::from_handle(own) }
 }
 
 unsafe fn act(this: Ptr, player: Ptr, data: *mut Ptr, order: Order) {

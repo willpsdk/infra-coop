@@ -22,6 +22,11 @@ PLAY
 4. The host picks Continue, Load co-op save or New game.
 
 Co-op has its own saves. Your single-player saves are not touched.
+Load co-op saves from a co-op room or the phone. The Story page only has story
+saves. Only the host can load, and everyone comes along.
+
+Play > Multiplayer > Outfit is where you pick your character and headwear. Your
+friends see it, and it is still there the next time you play.
 
 
 TALK TO EACH OTHER
@@ -49,8 +54,14 @@ and then create or join the room again. mp_net_steam goes back.
 GOOD TO KNOW
 
 - Up to four can play. Levels start when everyone has loaded in.
+- To get to a friend, open the console and type tp and any part of their name,
+  such as: tp Alfie. To bring them to you instead: summon Alfie
+- The mod sets Texture detail to Low, so that the bigger levels do not run
+  out of memory.
+- Achievements work in co-op, for everyone, unless cheats have been turned on.
 - Keys and keycards are shared. Batteries and the bolt cutters are not.
 - Some doors that lock behind you wait until everyone is through.
+- The raft, the helicopter and the company cars wait until everyone is there.
 - Lifts and trains to the next level wait until everyone is in. If one of you is
   stuck, press the button five times in a row and it leaves anyway.
 - If one of you dies, they come back where another player is.

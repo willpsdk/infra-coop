@@ -3,7 +3,7 @@
 //! a computer, a safe or a crane should only take over whoever uses it.
 
 use super::player::{self, HOST, PLAYERS};
-use super::{reading, team};
+use super::{reading, ride, team};
 use crate::{Ptr, Text, command::method, console::log, session};
 use std::ffi::CStr;
 use std::sync::Mutex;
@@ -102,6 +102,23 @@ pub(super) unsafe fn view(player: Ptr) -> u32 {
     unsafe { *player.byte_add(VIEW).cast::<u32>() }
 }
 
+pub(super) unsafe fn show_again(slot: usize) {
+    let (Some(base), Some(player)) = (player::server(), unsafe { player::connected(slot) }) else {
+        return;
+    };
+    let Some(camera) = (unsafe { player::from_handle(view(player)) }) else {
+        return;
+    };
+    if camera == player {
+        return;
+    }
+    unsafe {
+        let set: SetView = std::mem::transmute(base + SET_VIEW);
+        set(player, camera, *player.byte_add(VIEW + 4).cast::<bool>());
+    }
+    log(&format!("camera: player {slot} sees through theirs again"));
+}
+
 // Nothing has taken over what they see.
 pub(super) unsafe fn own_eyes(player: Ptr) -> bool {
     unsafe { player::from_handle(view(player)) }.is_none_or(|camera| camera == player)
@@ -172,9 +189,21 @@ pub(super) unsafe fn claim(camera: Ptr, input: Text, activator: Ptr) -> bool {
     {
         return true;
     }
-    let slot = unsafe { player::slot_of_entity(activator) };
+    let mut slot = unsafe { player::slot_of_entity(activator) };
     if slot == 0 {
-        return true;
+        // A fuel can sets one off. Whoever is closest to it is pouring.
+        if !is_personal(unsafe { player::name(camera) }) || unsafe { owner(camera) }.is_some() {
+            return true;
+        }
+        let thing = if activator.is_null() {
+            camera
+        } else {
+            activator
+        };
+        let Some(near) = (unsafe { nearest(thing) }) else {
+            return true;
+        };
+        slot = near;
     }
     let handle = unsafe { player::handle(camera) };
     if unsafe { player::others(slot) }.any(|(_, other)| unsafe { view(other) } == handle) {
@@ -182,6 +211,20 @@ pub(super) unsafe fn claim(camera: Ptr, input: Text, activator: Ptr) -> bool {
     }
     unsafe { own(camera, slot) };
     true
+}
+
+unsafe fn nearest(thing: Ptr) -> Option<usize> {
+    let at = unsafe { player::origin(thing) };
+    unsafe { player::everyone() }
+        .filter(|&(_, player)| unsafe { player::alive(player) })
+        .map(|(slot, player)| {
+            (
+                slot,
+                team::distance(&unsafe { player::origin(player) }, &at),
+            )
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(slot, _)| slot)
 }
 
 unsafe fn state(camera: Ptr) -> *mut State {
@@ -263,7 +306,7 @@ unsafe fn free(base: usize, player: Ptr) {
     log("camera: gone, its player is back");
 }
 
-unsafe fn in_vehicle(player: Ptr) -> bool {
+pub(super) unsafe fn in_vehicle(player: Ptr) -> bool {
     type Vehicle = unsafe extern "thiscall" fn(Ptr) -> Ptr;
     let vehicle: Vehicle = unsafe { std::mem::transmute(method(player, VEHICLE)) };
     !unsafe { vehicle(player) }.is_null()
@@ -330,10 +373,12 @@ unsafe fn watch(base: usize, host: Ptr, slot: usize, guest: Ptr, scene: Option<P
     }
 }
 
-// Someone's view is taken over, so this is no moment for a checkpoint.
+// Someone's view is taken over, so this is no moment for a checkpoint. A ride can
+// last for minutes and is saved along with its riders.
 pub(super) unsafe fn running() -> bool {
     session::coop_active()
-        && unsafe { player::everyone() }.any(|(_, player)| !unsafe { own_eyes(player) })
+        && unsafe { player::everyone() }
+            .any(|(slot, player)| !unsafe { own_eyes(player) || ride::aboard(slot) })
 }
 
 #[cfg(test)]

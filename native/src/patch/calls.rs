@@ -72,6 +72,10 @@ unsafe extern "thiscall" fn speak(this: Ptr, scene: Ptr, actor: Ptr, event: Ptr,
     LISTENER.store(0, Ordering::Release);
 }
 
+pub(super) fn is_for_one() -> bool {
+    LISTENER.load(Ordering::Acquire) != 0
+}
+
 unsafe extern "thiscall" fn recipients(
     engine: Ptr,
     nearby: bool,

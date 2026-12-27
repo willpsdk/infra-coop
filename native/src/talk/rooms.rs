@@ -60,6 +60,25 @@ pub(crate) struct Echo {
     pub from: Vec<Vec3>,
 }
 
+const ECHO_LEVEL: f32 = 0.5;
+const ECHO_LONGEST: f32 = 2.5;
+
+impl Echo {
+    pub fn calmer(&self) -> Self {
+        let mut calm = self.clone();
+        let begins = calm
+            .energy
+            .iter()
+            .position(|step| step.iter().any(|x| *x > 0.0));
+        for (i, step) in calm.energy.iter_mut().enumerate() {
+            let since = i.saturating_sub(begins.unwrap_or(0)) as f32 * HOP as f32 / RATE as f32;
+            let left = ECHO_LEVEL * 10f32.powf(-6.0 * since / ECHO_LONGEST);
+            step.iter_mut().for_each(|x| *x *= left);
+        }
+        calm
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Heard {
     pub id: u32,
@@ -749,6 +768,28 @@ mod tests {
                 "{band}: {got} {wanted}"
             );
         }
+    }
+
+    #[test]
+    fn long_echoes_are_calmed_the_most() {
+        let ring = |seconds: f32| Echo {
+            energy: (0..2000)
+                .map(|i| {
+                    let at = i as f32 * HOP as f32 / RATE as f32;
+                    [10f32.powf(-6.0 * at / seconds); BANDS]
+                })
+                .collect(),
+            from: vec![[0.0; 3]; 2000],
+        };
+        let whole = |echo: &Echo| echo.energy.iter().map(|step| step[4]).sum::<f32>();
+        let less = |seconds: f32| {
+            let echo = ring(seconds);
+            10.0 * (whole(&echo) / whole(&echo.calmer())).log10()
+        };
+        let (short, long) = (less(0.4), less(5.0));
+        assert!((3.0..4.5).contains(&short), "{short}");
+        assert!((7.0..9.0).contains(&long), "{long}");
+        assert!(Echo::default().calmer().energy.is_empty());
     }
 
     #[test]

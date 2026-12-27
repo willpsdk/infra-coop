@@ -19,6 +19,9 @@ static READY: AtomicBool = AtomicBool::new(false);
 // The next map continues this playthrough.
 static KEEP: AtomicBool = AtomicBool::new(false);
 static LOADING: AtomicBool = AtomicBool::new(false);
+static AGED: AtomicBool = AtomicBool::new(false);
+const NEWEST: &CStr = c"autosave";
+const OLDER: &CStr = c"autosave01";
 // What this playthrough last saved or loaded.
 static LAST: Mutex<Option<CString>> = Mutex::new(None);
 
@@ -61,6 +64,34 @@ pub(crate) fn remember(path: &CStr) {
         *last = Some(name);
         READY.store(true, Ordering::Release);
     }
+}
+
+fn ages(new: Option<&CStr>, last: Option<&CStr>, same_playthrough: bool, before: bool) -> bool {
+    if new == Some(NEWEST) {
+        same_playthrough && last == Some(NEWEST)
+    } else {
+        before
+    }
+}
+
+pub(crate) fn saved(path: &CStr) {
+    let new = save_name(path);
+    if let Ok(last) = LAST.lock() {
+        let before = AGED.load(Ordering::Acquire);
+        let aged = ages(new.as_deref(), last.as_deref(), ready(), before);
+        AGED.store(aged, Ordering::Release);
+    }
+    remember(path);
+}
+
+pub(crate) fn go_back() -> bool {
+    let known = AGED.swap(false, Ordering::AcqRel);
+    if !known || !OLDER.to_str().is_ok_and(saves::exists) {
+        return false;
+    }
+    LAST.lock()
+        .map(|mut last| *last = Some(OLDER.into()))
+        .is_ok()
 }
 
 // The engine starts loading a save. Co-op saves open a game for several.
@@ -212,5 +243,15 @@ mod tests {
             assert_eq!(save_name(path).as_deref(), Some(c"slot_2"));
         }
         assert_eq!(save_name(c"SAVE/"), None);
+    }
+
+    #[test]
+    fn only_a_checkpoint_of_this_playthrough_is_gone_back_to() {
+        let (new, quick) = (Some(NEWEST), Some(c"quick"));
+        assert!(ages(new, new, true, false));
+        assert!(!ages(new, new, false, true));
+        assert!(!ages(new, quick, true, true));
+        assert!(!ages(new, Some(OLDER), true, false));
+        assert!(ages(quick, new, true, true));
     }
 }

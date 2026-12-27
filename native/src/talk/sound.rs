@@ -306,6 +306,7 @@ unsafe fn open(recording: bool, id: &str) -> Option<Stream> {
     // Woken when there is something to do, and converted to what is wanted.
     const FLAGS: u32 = 0x4_0000 | 0x8000_0000 | 0x0800_0000;
     const CHAT: i32 = 8;
+    const GAME: i32 = 6;
     unsafe {
         let devices = enumerator()?;
         let device = if id.is_empty() {
@@ -329,7 +330,7 @@ unsafe fn open(recording: bool, id: &str) -> Option<Stream> {
             let properties = Properties {
                 size: size_of::<Properties>() as u32,
                 offload: 0,
-                category: CHAT,
+                category: if recording { CHAT } else { GAME },
                 options: 0,
             };
             set(client.0, &properties);

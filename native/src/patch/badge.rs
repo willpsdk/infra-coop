@@ -1,5 +1,5 @@
-use super::entities;
 use super::player::PLAYERS;
+use super::{entities, outfit};
 use crate::command::method;
 use crate::console::log;
 use crate::talk::stage::lock;
@@ -243,6 +243,15 @@ pub(super) fn own() -> Option<Card> {
     Some(Card { steam, name })
 }
 
+pub(super) fn name(slot: usize) -> String {
+    let badges = lock(&BADGES);
+    let known = slot.checked_sub(1).and_then(|i| badges.all.get(i));
+    known
+        .map(|badge| badge.card.name.clone())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| format!("Player {slot}"))
+}
+
 pub(super) fn know(slot: usize, card: Card) {
     let mut badges = lock(&BADGES);
     let Some(badge) = slot.checked_sub(1).and_then(|i| badges.all.get_mut(i)) else {
@@ -284,7 +293,10 @@ impl Badge {
 pub(super) unsafe fn frame(client: usize) {
     for slot in 1..=PLAYERS {
         if let Some(player) = unsafe { entities::in_slot(client, slot) } {
-            unsafe { player.byte_add(SKIN).cast::<i32>().write(slot as i32 - 1) };
+            unsafe {
+                let skin = outfit::skin(slot, player);
+                player.byte_add(SKIN).cast::<i32>().write(skin);
+            };
         }
     }
     let changed: Vec<Ptr> = {

@@ -86,7 +86,7 @@ class InstallationTests(unittest.TestCase):
             for page in screens.glob("infra_mp_*.res"):
                 if page.name != "infra_mp_lobby.res":
                     self.assertIn(page.name, source)
-            self.assertEqual(len(list(screens.iterdir())), 13)
+            self.assertEqual(len(list(screens.iterdir())), 15)
             install.commit(native.page_files(game, True))
             self.assertEqual([f.name for f in screens.iterdir()], ["infra_menu_main.res"])
 
@@ -104,6 +104,27 @@ class InstallationTests(unittest.TestCase):
             self.assertIn(native.MICROPHONE.rpartition("/")[2],
                           (native.ROOT / "src/patch/talk/choice.rs").read_text("utf8"))
             install.commit(native.walkie_files(game, True))
+            self.assertEqual([f for f in Path(root).rglob("*") if f.is_file()], [])
+
+    def test_the_outfits_come_and_go(self):
+        with tempfile.TemporaryDirectory() as root:
+            game = Namespace(path=lambda name: str(Path(root, name)))
+            install.commit(native.outfit_files(game, False))
+            source = (native.ROOT / "src/patch/outfit/looks.rs").read_text("utf8")
+            models = sorted(Path(root, "infra/models/infra_mp").glob("*.mdl"))
+            self.assertEqual(len(models), 9)
+            for model in models:
+                self.assertIn("models/infra_mp/" + model.name, source)
+                for end in (".vvd", ".dx90.vtx"):
+                    self.assertTrue(model.with_suffix(end).is_file())
+            pictures = Path(root, "infra/materials/vgui/infra_mp")
+            self.assertEqual(len(list(pictures.glob("*.vtf"))), 120)
+            for picture in pictures.glob("*.vmt"):
+                self.assertIn("vgui/infra_mp/" + picture.stem, picture.read_text("utf8"))
+                self.assertTrue(picture.with_suffix(".vtf").is_file())
+            self.assertIn(native.CHOSEN_OUTFIT.rpartition("/")[2],
+                          (native.ROOT / "src/patch/outfit.rs").read_text("utf8"))
+            install.commit(native.outfit_files(game, True))
             self.assertEqual([f for f in Path(root).rglob("*") if f.is_file()], [])
 
     def test_epic_settings_keep_a_filled_in_secret(self):

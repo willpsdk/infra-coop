@@ -23,29 +23,62 @@
 			"wide"				"440" // 20 padding for scrollbar
 			"tall"				"686"
 
+			"slider_voicevolume"
+			{
+				"ControlName"		"CINFRAOptionsMenuSlider"
+				"labelText"			"Voice Chat Volume"
+				"labelTextShort"	"Voice"
+				"scale"				"0.1"
+				"listposition"		"2"
+			}
+
+			"slider_radiovolume"
+			{
+				"ControlName"		"CINFRAOptionsMenuSlider"
+				"labelText"			"Radio Volume"
+				"labelTextShort"	"Radio"
+				"scale"				"0.1"
+				"listposition"		"3"
+			}
+
+			"spacer_sliders"
+			{
+				"listposition"		"4"
+			}
+
+			"button_soundquality"
+			{
+				"listposition"		"5"
+			}
+
+			"button_speakers"
+			{
+				"listposition"		"6"
+			}
+
 			"button_microphone"
 			{
 				"ControlName"		"CINFRAOptionsMenuCycleableButton"
 				"labelText"			"Microphone"
 				"labelTextShort"	"Mic"
 				"command"			"cycle microphone"
-				"listposition"		"5"
+				"listposition"		"7"
 			}
 
-			// The game's own list follows one place further down.
+			// The game's own list follows three places further down.
 			"spacer_captions"
 			{
-				"listposition"		"6"
+				"listposition"		"8"
 			}
 
 			"button_captions"
 			{
-				"listposition"		"7"
+				"listposition"		"9"
 			}
 
 			"spacer_buttons"
 			{
-				"listposition"		"8"
+				"listposition"		"10"
 			}
 
 			"apply_button"

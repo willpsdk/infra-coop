@@ -2,6 +2,7 @@
 //! the engine has for its own voice chat, which nothing else uses in co-op.
 
 use super::super::badge::Card;
+use super::super::outfit::Outfit;
 use super::super::player::PLAYERS;
 use crate::talk::stage::{Radio, Signal};
 use crate::talk::stream::Piece;
@@ -12,6 +13,9 @@ const VOICE: u8 = 1;
 const PEOPLE: u8 = 2;
 const ME: u8 = 3;
 const CARD: u8 = 4;
+const GO: u8 = 5;
+const FETCH: u8 = 6;
+const OUTFIT: u8 = 7;
 // The longest name that Steam has.
 const NAME: usize = 128;
 // The most that fits into one of the engine's messages.
@@ -68,6 +72,9 @@ pub(super) enum Message {
     Me(Who),
     // From everybody to everybody, by way of the host.
     Card(Card),
+    Go(u8),
+    Fetch(u8),
+    Outfit(Outfit),
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -142,6 +149,9 @@ impl Message {
                 out.extend([ME, u8::from(who.epic)]);
                 out.extend(who.id.to_le_bytes());
             }
+            Self::Go(slot) => out.extend([GO, *slot]),
+            Self::Fetch(slot) => out.extend([FETCH, *slot]),
+            Self::Outfit(one) => out.extend([OUTFIT, one.character, one.hat]),
             Self::Card(card) => {
                 out.push(CARD);
                 out.extend(card.steam.to_le_bytes());
@@ -205,6 +215,18 @@ impl Message {
                     epic: epic != 0,
                 }))
             }
+            [GO] => {
+                let [slot] = reader.take()?;
+                Some(Self::Go(slot))
+            }
+            [FETCH] => {
+                let [slot] = reader.take()?;
+                Some(Self::Fetch(slot))
+            }
+            [OUTFIT] => {
+                let [character, hat] = reader.take()?;
+                Some(Self::Outfit(Outfit { character, hat }))
+            }
             [CARD] => {
                 let steam = u64::from_le_bytes(reader.take()?);
                 let name = std::str::from_utf8(reader.0).ok()?;
@@ -266,6 +288,12 @@ mod tests {
             voice(Sound::End, false, true),
             Message::People([Some(someone), None, Some(other), None]),
             Message::Me(Who { id: 7, epic: true }),
+            Message::Go(2),
+            Message::Fetch(3),
+            Message::Outfit(Outfit {
+                character: 4,
+                hat: 9,
+            }),
             Message::Card(Card {
                 steam: 0x0110_0001_1234_5678,
                 name: "Märk \u{1F527}".into(),

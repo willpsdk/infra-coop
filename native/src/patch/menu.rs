@@ -3,7 +3,7 @@
 //! picks a save or a chapter on the game's own wall projector.
 
 use super::player::PLAYERS;
-use super::{Edit, client_base, player, saves};
+use super::{Edit, client_base, outfit, player, saves};
 use crate::room::{self, CODE_LENGTH, Lobby, View};
 use crate::{Ptr, Text, command, command::method, console::log};
 use std::ffi::{CStr, CString};
@@ -18,6 +18,11 @@ const GLOBALS: usize = 0x005E_5704;
 const SET_ENABLED: usize = 0x6C / 4;
 const LOAD_SETTINGS: usize = 0x2DC / 4;
 const SET_TEXT: usize = 0x2FC / 4;
+const IS_ENABLED: usize = 0x70 / 4;
+const PARENT: usize = 0x2C / 4;
+const NAVIGATE_TO_CHILD: usize = 0x268 / 4;
+const BUTTON_STATE: usize = 0x1B8;
+const ARMED: u16 = 1;
 // CINFRAMenuScreen: when its fade ends, and the command that follows it.
 const FADE_END: usize = 0x224;
 const COMMAND_READY: usize = 0x229;
@@ -25,14 +30,15 @@ const COMMAND: usize = 0x22A;
 const COMMAND_SIZE: usize = 0xFF;
 
 const STOCK_MAIN: &str = "scripts/screens/infra_menu_main.res";
-const STOCK_LOAD: &str = "scripts/screens/infra_menu_load_game.res";
 const STOCK_CHAPTERS: &str = "scripts/screens/infra_menu_chapters.res";
 const PLAY: &str = "scripts/screens/infra_mp_play.res";
 const COOP: &str = "scripts/screens/infra_mp_coop.res";
 const JOIN: &str = "scripts/screens/infra_mp_join.res";
+const OUTFIT: &str = "scripts/screens/infra_mp_outfit.res";
 const HOST: &str = "scripts/screens/infra_mp_lobby_host.res";
 const GUEST: &str = "scripts/screens/infra_mp_lobby_guest.res";
 const LOAD: &str = "scripts/screens/infra_mp_load_game.res";
+const STORY_LOAD: &str = "scripts/screens/infra_mp_story_load_game.res";
 const CHAPTERS: &str = "scripts/screens/infra_mp_chapters.res";
 
 // ButtonCode_t
@@ -41,6 +47,8 @@ const KEY_V: i32 = 32;
 const KEY_Z: i32 = 36;
 const KEY_PAD_DECIMAL: i32 = 52;
 const KEY_BACKSPACE: i32 = 66;
+const KEY_LEFT: i32 = 89;
+const KEY_RIGHT: i32 = 91;
 
 pub(super) type OnCommand = unsafe extern "thiscall" fn(Ptr, Text);
 pub(super) type LoadSettings = unsafe extern "thiscall" fn(Ptr, Text, Text, Ptr, Ptr);
@@ -58,6 +66,7 @@ static CHAPTERS_COMMAND: AtomicUsize = AtomicUsize::new(0);
 static CHAPTERS_THINK: AtomicUsize = AtomicUsize::new(0);
 static KEY_CODE: AtomicUsize = AtomicUsize::new(0);
 static KEY_TYPED: AtomicUsize = AtomicUsize::new(0);
+static BUTTON_ENTER: AtomicUsize = AtomicUsize::new(0);
 
 pub(super) const EDITS: &[Edit] = &[
     // CINFRAMenuMainScreen
@@ -112,6 +121,12 @@ pub(super) const EDITS: &[Edit] = &[
         || key_typed as *const () as usize,
         &KEY_TYPED,
     ),
+    Edit::hook(
+        0x004E_B3E0,
+        0x001C_DF40,
+        || button_enter as *const () as usize,
+        &BUTTON_ENTER,
+    ),
 ];
 
 struct Menu {
@@ -128,6 +143,7 @@ struct Menu {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Built {
+    Stock,
     Single,
     // Counts the visits, since saves change between them.
     Coop(u32),
@@ -147,10 +163,17 @@ static MENU: Mutex<Menu> = Mutex::new(Menu {
     shown: None,
     typed: String::new(),
     copied: false,
-    load: (0, Built::Single),
-    chapters: (0, Built::Single),
+    load: (0, Built::Stock),
+    chapters: (0, Built::Stock),
 });
 static VISITS: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn begin() {
+    if let Ok(mut menu) = MENU.lock() {
+        menu.load = (0, Built::Stock);
+        menu.chapters = (0, Built::Stock);
+    }
+}
 
 // Without our files the menu stays as it was.
 pub(super) fn installed() -> bool {
@@ -159,9 +182,11 @@ pub(super) fn installed() -> bool {
         let game = std::env::current_exe()
             .ok()
             .and_then(|exe| Some(exe.parent()?.join("infra")));
-        let all = [PLAY, COOP, JOIN, HOST, GUEST, LOAD, CHAPTERS]
-            .iter()
-            .all(|page| game.as_ref().is_some_and(|game| game.join(page).is_file()));
+        let all = [
+            PLAY, COOP, JOIN, OUTFIT, HOST, GUEST, LOAD, STORY_LOAD, CHAPTERS,
+        ]
+        .iter()
+        .all(|page| game.as_ref().is_some_and(|game| game.join(page).is_file()));
         if !all {
             log("menu: the co-op pages are not installed");
         }
@@ -236,6 +261,7 @@ fn home(view: &View) -> &'static str {
 fn follow(page: &str, view: &View) -> Option<&'static str> {
     let lobby = page == HOST || page == GUEST;
     match &view.room {
+        _ if page == OUTFIT => None,
         Some(_) if page != home(view) => Some(home(view)),
         None if lobby => Some(COOP),
         _ => None,
@@ -348,6 +374,9 @@ pub(crate) fn tick() {
     if let Some(next) = follow(&page, &view) {
         return unsafe { open(screen, next) };
     }
+    if page == OUTFIT {
+        return unsafe { outfit::page::read(screen) };
+    }
     if ![COOP, JOIN, HOST, GUEST].contains(&page.as_str()) {
         return;
     }
@@ -387,6 +416,7 @@ unsafe extern "thiscall" fn main_load(this: Ptr, file: Text, path: Text, keys: P
     let Ok(file) = CString::new(page.as_str()) else {
         return;
     };
+    outfit::page::leave();
     if let Ok(mut menu) = MENU.lock() {
         menu.screen = this as usize;
         menu.page = page;
@@ -404,8 +434,11 @@ unsafe extern "thiscall" fn main_command(this: Ptr, command: Text) {
         "coop_story" => trigger(c"play"),
         "coop" => {
             room::forget_problem();
-            unsafe { open(this, COOP) };
+            let view = room::view();
+            let page = view.room.as_ref().map_or(COOP, |_| home(&view));
+            unsafe { open(this, page) };
         }
+        "coop_outfit" => unsafe { open(this, OUTFIT) },
         "coop_create" => room::create(),
         "coop_enter" => {
             room::forget_problem();
@@ -538,7 +571,10 @@ unsafe extern "thiscall" fn chapters_command(this: Ptr, command: Text) {
 // The projector screens list the saves once, when the menu starts. Build them
 // again for co-op, and once more for single-player afterwards.
 unsafe fn rebuild(this: Ptr, part: fn(&mut Menu) -> &mut (usize, Built), pages: [&str; 2]) {
-    let wanted = if room::hosting() && installed() {
+    if !installed() {
+        return;
+    }
+    let wanted = if room::hosting() {
         Built::Coop(VISITS.load(Ordering::Acquire) as u32)
     } else {
         Built::Single
@@ -547,7 +583,7 @@ unsafe fn rebuild(this: Ptr, part: fn(&mut Menu) -> &mut (usize, Built), pages: 
         let Ok(mut menu) = MENU.lock() else { return };
         let built = part(&mut menu);
         if built.0 != this as usize {
-            *built = (this as usize, Built::Single);
+            *built = (this as usize, Built::Stock);
         }
         if built.1 == wanted {
             return;
@@ -558,7 +594,7 @@ unsafe fn rebuild(this: Ptr, part: fn(&mut Menu) -> &mut (usize, Built), pages: 
 }
 
 unsafe extern "thiscall" fn load_think(this: Ptr) {
-    unsafe { rebuild(this, |menu| &mut menu.load, [STOCK_LOAD, LOAD]) };
+    unsafe { rebuild(this, |menu| &mut menu.load, [STORY_LOAD, LOAD]) };
     let original: Think = unsafe { std::mem::transmute(LOAD_THINK.load(Ordering::Acquire)) };
     unsafe { original(this) };
 }
@@ -572,9 +608,18 @@ unsafe extern "thiscall" fn chapters_think(this: Ptr) {
 
 // Whether keys go into the room code now.
 fn typing() -> bool {
-    let Some(screen) = screen() else { return false };
+    showing(JOIN).is_some()
+}
+
+fn showing(page: &str) -> Option<Ptr> {
+    let screen = screen()?;
     MENU.lock()
-        .is_ok_and(|menu| menu.screen == screen as usize && menu.page == JOIN)
+        .is_ok_and(|menu| menu.screen == screen as usize && menu.page == page)
+        .then_some(screen)
+}
+
+pub(super) unsafe fn armed(button: Ptr) -> bool {
+    unsafe { *button.byte_add(BUTTON_STATE).cast::<u16>() & ARMED != 0 }
 }
 
 unsafe extern "thiscall" fn key_code(this: Ptr, code: i32) {
@@ -597,6 +642,12 @@ unsafe extern "thiscall" fn key_code(this: Ptr, code: i32) {
             KEY_0..=KEY_Z | 37..=KEY_PAD_DECIMAL => return,
             _ => {}
         }
+    }
+    if (code == KEY_LEFT || code == KEY_RIGHT)
+        && let Some(screen) = showing(OUTFIT)
+    {
+        let by = if code == KEY_LEFT { -1 } else { 1 };
+        return unsafe { outfit::page::step(screen, by) };
     }
     let original: KeyCode = unsafe { std::mem::transmute(KEY_CODE.load(Ordering::Acquire)) };
     unsafe { original(this, code) };
@@ -626,6 +677,31 @@ unsafe extern "thiscall" fn key_typed(this: Ptr, typed: u32) {
     }
     let original: KeyTyped = unsafe { std::mem::transmute(KEY_TYPED.load(Ordering::Acquire)) };
     unsafe { original(this, typed) };
+}
+
+fn on_our_page() -> bool {
+    MENU.lock()
+        .is_ok_and(|menu| [PLAY, COOP, JOIN, OUTFIT, HOST, GUEST].contains(&menu.page.as_str()))
+}
+
+unsafe extern "thiscall" fn button_enter(this: Ptr) {
+    type Test = unsafe extern "thiscall" fn(Ptr) -> bool;
+    type Parent = unsafe extern "thiscall" fn(Ptr) -> Ptr;
+    type Navigate = unsafe extern "thiscall" fn(Ptr, Ptr);
+    let original: Think = unsafe { std::mem::transmute(BUTTON_ENTER.load(Ordering::Acquire)) };
+    unsafe {
+        original(this);
+        let enabled: Test = std::mem::transmute(method(this, IS_ENABLED));
+        if armed(this) || !on_our_page() || !enabled(this) {
+            return;
+        }
+        let parent: Parent = std::mem::transmute(method(this, PARENT));
+        let list = parent(this);
+        if !list.is_null() {
+            let navigate: Navigate = std::mem::transmute(method(list, NAVIGATE_TO_CHILD));
+            navigate(list, this);
+        }
+    }
 }
 
 mod clipboard {
@@ -735,6 +811,8 @@ mod tests {
         assert_eq!(follow(GUEST, &view(None)), Some(COOP));
         assert_eq!(follow(STOCK_MAIN, &view(None)), None);
         assert_eq!(follow(JOIN, &view(None)), None);
+        assert_eq!(follow(OUTFIT, &view(Some(true))), None);
+        assert_eq!(follow(OUTFIT, &view(None)), None);
         assert_eq!(home(&view(None)), STOCK_MAIN);
     }
 

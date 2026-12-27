@@ -72,6 +72,7 @@ pub(crate) struct Moment {
     // Whether the button of this player's own radio is down.
     pub pressed: bool,
     pub volume: f32,
+    pub loud: [f32; 2],
     pub headphones: bool,
 }
 
@@ -88,6 +89,7 @@ impl Default for Moment {
             me: 0,
             pressed: false,
             volume: 0.0,
+            loud: [1.0; 2],
             headphones: true,
         }
     }
@@ -148,6 +150,7 @@ pub(crate) struct Stage {
     reaches: [[Reach; PLAYERS]; PLAYERS],
     signals: [(f32, f32); PLAYERS],
     blocks: u32,
+    loud: [f32; 2],
 }
 
 impl Stage {
@@ -167,6 +170,7 @@ impl Stage {
             reaches: [[(0.0, 0.0); PLAYERS]; PLAYERS],
             signals: [(FREE, 0.0); PLAYERS],
             blocks: 0,
+            loud: [1.0; 2],
         }
     }
 
@@ -277,7 +281,7 @@ impl Stage {
                     heard.push((k as u32, carrier, link));
                 }
             }
-            self.receivers[i].receive(&heard, self.senders[i].sending(), &mut out);
+            self.receivers[i].receive(&heard, &mut out);
             if person.radio == Radio::Pocket {
                 for x in &mut out {
                     let low = self.muffled[i]
@@ -306,13 +310,22 @@ impl Stage {
         let view = &moment.view;
         let mut own = [0.0; BLOCK];
         self.button.play(moment.pressed, &mut own);
-        for (x, y) in own.iter_mut().zip(&radios[me]) {
-            *x += y;
+        let from = std::mem::replace(&mut self.loud, moment.loud);
+        let [voice_at, radio_at] = [0, 1].map(|k| {
+            let step = (moment.loud[k] - from[k]) / BLOCK as f32;
+            move |i: usize| from[k] + step * (i + 1) as f32
+        });
+        for (i, (x, y)) in own.iter_mut().zip(&radios[me]).enumerate() {
+            *x = (*x + y) * radio_at(i);
         }
         for (i, voice) in voices.iter_mut().enumerate() {
-            let radio = if i == me { &own } else { &radios[i] };
-            for (x, y) in voice.iter_mut().zip(radio) {
-                *x += y;
+            for (at, x) in voice.iter_mut().enumerate() {
+                let radio = if i == me {
+                    own[at]
+                } else {
+                    radios[i][at] * radio_at(at)
+                };
+                *x = *x * voice_at(at) + radio;
             }
         }
         let mut all = Vec::new();
@@ -426,6 +439,7 @@ impl Surveyor {
         let ear = moment.view.ear;
         for heard in self.rooms.listen(&scene, ear, &speakers, time, most) {
             let i = heard.id as usize;
+            let calm = heard.echo.calmer();
             let mine = i == moment.me;
             let mut routes = heard.routes;
             if mine {
@@ -438,7 +452,7 @@ impl Surveyor {
             let old = self.played[i].as_ref();
             let wanted = old.is_none_or(|(echo, round)| {
                 let age = self.round.wrapping_sub(*round);
-                let off = differ(echo, &heard.echo);
+                let off = differ(echo, &calm);
                 off > 0.12 && age >= if quiet { 15 } else { 2 } || off > 0.04 && age > 40
             });
             if wanted {
@@ -447,13 +461,13 @@ impl Surveyor {
                 } else {
                     0
                 };
-                let ring = self.spinner.spin(&heard.echo, heard.id, sooner as usize);
+                let ring = self.spinner.spin(&calm, heard.id, sooner as usize);
                 lock(&shared.places)[i].ring = Some(Arc::new(ring));
                 if mine {
-                    let ring = self.spinner.spin(&heard.echo, OWN_RADIO, 0);
+                    let ring = self.spinner.spin(&calm, OWN_RADIO, 0);
                     lock(&shared.places)[PLAYERS].ring = Some(Arc::new(ring));
                 }
-                self.played[i] = Some((heard.echo, self.round));
+                self.played[i] = Some((calm, self.round));
             }
         }
         for (i, person) in moment.people.iter().enumerate() {
@@ -591,6 +605,78 @@ mod tests {
         assert!(level(30) < 0.005);
         lock(&shared.moment).pressed = false;
         assert!(level(17) > 0.01);
+    }
+
+    #[test]
+    fn voices_and_radios_have_volumes_of_their_own() {
+        let level = |away: f32, pressed: bool, loud: [f32; 2]| {
+            let shared = Shared::default();
+            {
+                let mut moment = lock(&shared.moment);
+                moment.people = [person([0.0; 3]), person([away, 0.0, 0.0]), None, None];
+                moment.volume = 1.0;
+                moment.loud = loud;
+            }
+            lock(&shared.reaches)[0][1] = (30.0, 1.0);
+            lock(&shared.places)[1].routes = vec![open_way()];
+            let mut stage = Stage::new();
+            let (mut sum, mut out) = (0.0, [0.0; 2 * BLOCK]);
+            for block in 0..160u32 {
+                if block % 2 == 0 {
+                    let sound = (0..1024).map(|i| {
+                        let at = (block * 512 + i) as f32 / RATE as f32;
+                        0.1 * (2.0 * std::f32::consts::PI * 700.0 * at).sin()
+                    });
+                    let piece = Piece::Samples(sound.collect());
+                    lock(&shared.streams[1]).push(block / 2, piece, pressed, false);
+                }
+                stage.render(&shared, &Layout::Headphones, 2, &mut out);
+                sum += if block > 60 { rms(&out) / 99.0 } else { 0.0 };
+            }
+            sum
+        };
+        let near = |loud| level(200.0, false, loud);
+        let far = |loud| level(9000.0, true, loud);
+        assert!((near([0.5, 1.0]) / near([1.0, 1.0]) - 0.5).abs() < 0.05);
+        assert!((near([1.0, 0.0]) / near([1.0, 1.0]) - 1.0).abs() < 0.05);
+        assert!((far([1.0, 0.5]) / far([1.0, 1.0]) - 0.5).abs() < 0.1);
+        assert!(far([0.0, 1.0]) > 0.9 * far([1.0, 1.0]));
+        assert!(near([0.0, 1.0]) < 1e-4);
+    }
+
+    #[test]
+    fn both_can_talk_over_the_radio_at_once() {
+        let level = |pressed: bool| {
+            let shared = Shared::default();
+            {
+                let mut moment = lock(&shared.moment);
+                moment.people = [person([0.0; 3]), person([9000.0, 0.0, 0.0]), None, None];
+                moment.volume = 1.0;
+                moment.pressed = pressed;
+            }
+            lock(&shared.reaches)[0][1] = (30.0, 1.0);
+            let mut stage = Stage::new();
+            let mut all = Vec::new();
+            for block in 0..160u32 {
+                if block % 2 == 0 {
+                    let sound = (0..1024).map(|i| {
+                        let at = (block * 512 + i) as f32 / RATE as f32;
+                        0.1 * (2.0 * std::f32::consts::PI * 700.0 * at).sin()
+                    });
+                    let piece = Piece::Samples(sound.collect());
+                    lock(&shared.streams[1]).push(block / 2, piece, true, false);
+                }
+                let mut out = [0.0; 2 * BLOCK];
+                stage.render(&shared, &Layout::Headphones, 2, &mut out);
+                if block >= 80 {
+                    all.extend(out);
+                }
+            }
+            rms(&all)
+        };
+        let (listens, talks) = (level(false), level(true));
+        assert!(listens > 0.05, "{listens}");
+        assert!((talks / listens - 1.0).abs() < 0.1, "{listens} {talks}");
     }
 
     #[test]

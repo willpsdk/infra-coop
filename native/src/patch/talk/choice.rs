@@ -1,7 +1,8 @@
 //! Which microphone the player wants: a row in INFRA's own audio settings, and a
 //! small file that remembers it.
 
-use super::super::{Edit, client_base, menu};
+use super::super::{Edit, client_base, menu, outfit};
+use super::volumes;
 use crate::talk::sound::{Microphone, microphones};
 use crate::talk::stage::lock;
 use crate::{Ptr, Text, console::log};
@@ -162,28 +163,27 @@ unsafe extern "thiscall" fn choose_all(page: Ptr, inside: Ptr) {
         if let Some(row) = row {
             fill(row);
         }
+        outfit::page::fill(page);
         let original: ChooseAll = std::mem::transmute(CHOOSE_ALL_ORIGINAL.load(Ordering::Acquire));
         original(page, inside);
         if let Some(row) = row {
             show(row);
         }
+        volumes::show(page);
+        outfit::page::show(page);
     }
 }
 
-unsafe fn fill(row: Ptr) {
+pub(in crate::patch) unsafe fn offer<'a>(row: Ptr, names: impl Iterator<Item = &'a str>) {
     type Clear = unsafe extern "thiscall" fn(Ptr);
     type Add = unsafe extern "thiscall" fn(Ptr, i32, *const [usize; 4]);
     let Some(base) = client_base() else { return };
-    // Windows wants to be asked in a way that the game's own thread may not be
-    // set up for.
-    let found = std::thread::spawn(microphones).join().unwrap_or_default();
-    let offers = offers(found, &now());
     unsafe {
         let clear: Clear = std::mem::transmute(base + CLEAR);
         let add: Add = std::mem::transmute(base + ADD);
         clear(row);
-        for (key, (_, name)) in (0..).zip(&offers) {
-            let name = CString::new(name.as_str()).unwrap_or_default();
+        for (key, name) in (0..).zip(names) {
+            let name = CString::new(name).unwrap_or_default();
             // A CUtlString whose text belongs to somebody else.
             let text = [
                 name.as_ptr() as usize,
@@ -194,34 +194,50 @@ unsafe fn fill(row: Ptr) {
             add(row, key, &raw const text);
         }
     }
+}
+
+pub(in crate::patch) unsafe fn put(row: Ptr, key: i32) {
+    type Choose = unsafe extern "thiscall" fn(Ptr, i32);
+    let Some(base) = client_base() else { return };
+    let choose: Choose = unsafe { std::mem::transmute(base + CHOOSE) };
+    unsafe { choose(row, key) };
+}
+
+pub(in crate::patch) unsafe fn chosen(row: Ptr) -> Option<i32> {
+    type Chosen = unsafe extern "thiscall" fn(Ptr) -> i32;
+    let chosen: Chosen = unsafe { std::mem::transmute(client_base()? + CHOSEN) };
+    Some(unsafe { chosen(row) })
+}
+
+unsafe fn fill(row: Ptr) {
+    // Windows wants to be asked in a way that the game's own thread may not be
+    // set up for.
+    let found = std::thread::spawn(microphones).join().unwrap_or_default();
+    let offers = offers(found, &now());
+    unsafe { offer(row, offers.iter().map(|(_, name)| name.as_str())) };
     *lock(&OFFERED) = offers.into_iter().map(|(choice, _)| choice).collect();
 }
 
 // Goes to what is chosen now.
 unsafe fn show(row: Ptr) {
-    type Choose = unsafe extern "thiscall" fn(Ptr, i32);
-    let Some(base) = client_base() else { return };
     let now = now();
     let same = |one: &Choice| match (one, &now) {
         (Choice::This(one), Choice::This(now)) => one.id == now.id,
         (one, now) => one == now,
     };
     let key = lock(&OFFERED).iter().position(same).unwrap_or(0);
-    unsafe {
-        let choose: Choose = std::mem::transmute(base + CHOOSE);
-        choose(row, key as i32);
-    }
+    unsafe { put(row, key as i32) };
 }
 
 unsafe extern "thiscall" fn on_command(page: Ptr, command: Text) {
-    type Chosen = unsafe extern "thiscall" fn(Ptr) -> i32;
     unsafe {
+        if menu::text(command) == "apply" {
+            volumes::apply(page);
+        }
         if menu::text(command) == "apply"
             && let Some(row) = menu::child(page, ROW)
-            && let Some(base) = client_base()
+            && let Some(key) = chosen(row)
         {
-            let chosen: Chosen = std::mem::transmute(base + CHOSEN);
-            let key = chosen(row);
             let offered = lock(&OFFERED).get(key as usize).cloned();
             if let Some(choice) = offered {
                 choose(choice);
@@ -230,6 +246,7 @@ unsafe extern "thiscall" fn on_command(page: Ptr, command: Text) {
         let original: menu::OnCommand =
             std::mem::transmute(COMMAND_ORIGINAL.load(Ordering::Acquire));
         original(page, command);
+        menu::tick();
     }
 }
 

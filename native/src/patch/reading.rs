@@ -316,13 +316,9 @@ unsafe extern "thiscall" fn input(
     if climb && value.0[4] == STRING {
         value.0[0] = unsafe { climb::translate(value.0[0] as Text, slot) } as u32;
     }
-    let done = acting_for(player, || unsafe {
+    acting_for(player, || unsafe {
         original(this, name, activator, caller, value, output)
-    });
-    if climb && cameras::is_enable(name) {
-        unsafe { climb::begun(this, slot) };
-    }
-    done
+    })
 }
 
 unsafe extern "thiscall" fn think(this: Ptr) {

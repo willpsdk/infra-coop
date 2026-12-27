@@ -49,7 +49,7 @@ const COOP_CVARS: &[(&CStr, &CStr)] = &[
 
 struct Registration {
     cvar: Ptr,
-    commands: [Command; 9],
+    commands: [Command; 11],
 }
 
 // Source retains the command pointer until UnregisterConCommand on unload.
@@ -78,7 +78,7 @@ fn command(
     }
 }
 
-fn commands(methods: Ptr) -> [Command; 9] {
+fn commands(methods: Ptr) -> [Command; 11] {
     [
         command(
             methods,
@@ -134,6 +134,18 @@ fn commands(methods: Ptr) -> [Command; 9] {
             c"Play co-op through Steam",
             online::steam_command,
         ),
+        command(
+            methods,
+            c"tp",
+            c"Go to another player: tp <part of their name>",
+            crate::patch::talk::go::command,
+        ),
+        command(
+            methods,
+            c"summon",
+            c"Bring another player to you: summon <part of their name>",
+            crate::patch::talk::go::summon,
+        ),
     ]
 }
 
@@ -183,6 +195,26 @@ pub fn apply_convars() -> (usize, usize) {
         applied += 1;
     }
     (applied, missing)
+}
+
+pub(crate) fn spare_memory() {
+    if number(c"mat_picmip").is_some_and(|picmip| picmip < 1.0) {
+        set(c"mat_picmip", c"1");
+    }
+}
+
+fn set(name: &CStr, value: &CStr) {
+    let registration = REGISTERED.load(Ordering::Acquire);
+    if registration.is_null() {
+        return;
+    }
+    let cvar = unsafe { (*registration).cvar };
+    let find_var: Find = unsafe { std::mem::transmute(method(cvar, 16)) };
+    let var = unsafe { find_var(cvar, name.as_ptr()) };
+    if !var.is_null() {
+        let set_value: SetStr = unsafe { std::mem::transmute(method(var, 14)) };
+        unsafe { set_value(var, value.as_ptr()) };
+    }
 }
 
 pub fn unregister() {

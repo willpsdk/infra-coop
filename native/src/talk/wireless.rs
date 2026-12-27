@@ -7,7 +7,8 @@ static CHIRP: &[u8] = include_bytes!("../../../assets/voice/chirp.raw");
 pub(crate) const LEAD: usize = 8640;
 const SWING: f32 = 2500.0;
 const WAVE: f32 = 0.672;
-const BURST: f32 = 0.08;
+const BURST: f32 = 0.072;
+const STATIC: f32 = 1.27;
 pub(crate) const WORST: f32 = 9.5;
 
 fn chirp(at: usize) -> f32 {
@@ -59,10 +60,6 @@ impl Sender {
             turn: 0.0,
             drift,
         }
-    }
-
-    pub fn sending(&self) -> bool {
-        self.down.is_some()
     }
 
     pub fn send(&mut self, voice: &[f32], pressed: bool) -> Option<Carrier> {
@@ -207,12 +204,7 @@ impl Receiver {
         }
     }
 
-    pub fn receive(
-        &mut self,
-        carriers: &[(u32, &Carrier, Link)],
-        muted: bool,
-        out: &mut [f32; BLOCK],
-    ) {
+    pub fn receive(&mut self, carriers: &[(u32, &Carrier, Link)], out: &mut [f32; BLOCK]) {
         out.fill(0.0);
         if carriers.is_empty() && self.hold == 0 && self.open < 1e-4 {
             self.noise = 1.0;
@@ -243,7 +235,7 @@ impl Receiver {
         self.links = carriers.iter().map(|(id, _, link)| (*id, *link)).collect();
         for i in 0..BLOCK {
             let [a, b] = self.random.normal();
-            let mut now = [re[i] + 1.41 * a, im[i] + 1.41 * b];
+            let mut now = [re[i] + STATIC * a, im[i] + STATIC * b];
             for (x, filters) in now.iter_mut().zip(&mut self.filter) {
                 *x = filters.iter_mut().fold(*x, |x, filter| filter.next(x));
             }
@@ -270,7 +262,7 @@ impl Receiver {
                 .sound
                 .iter_mut()
                 .fold(self.low * 2.6, |x, filter| filter.next(x));
-            out[i] = if muted { 0.0 } else { x * self.open };
+            out[i] = x * self.open;
         }
         for filter in self.filter.iter_mut().flatten().chain(&mut self.sound) {
             filter.settle();
@@ -372,7 +364,7 @@ mod tests {
                 .map(|carrier| (1, carrier, Link { re: gain, im: 0.0 }))
                 .collect();
             let mut out = [0.0; BLOCK];
-            receiver.receive(&carriers, false, &mut out);
+            receiver.receive(&carriers, &mut out);
             all.extend(out);
         }
         all
@@ -452,7 +444,7 @@ mod tests {
                 im: 0.0,
             };
             let mut out = [0.0; BLOCK];
-            receiver.receive(&[(1, &a, link(38.0)), (2, &b, link(20.0))], false, &mut out);
+            receiver.receive(&[(1, &a, link(38.0)), (2, &b, link(20.0))], &mut out);
             all.extend(out);
         }
         assert!(purity(&all[20_000..]) > 6.0, "{}", purity(&all[20_000..]));

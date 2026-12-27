@@ -9,7 +9,7 @@
 		"ypos"		"138"
 		"zpos"		"0"
 		"wide"		"340"
-		"tall"		"200"
+		"tall"		"240"
 
 		"copy_button"
 		{
@@ -43,12 +43,26 @@
 			"listposition"		"3"
 		}
 
+		"outfit_button"
+		{
+			"ControlName"		"CINFRAMenuItemButton"
+			"labelText"		"Outfit"
+			"command"		"coop_outfit"
+			"listposition"		"4"
+		}
+
 		"back_button"
 		{
 			"ControlName"		"CINFRAMenuItemButton"
 			"labelText"		"Leave room"
 			"command"		"coop_leave"
-			"listposition"		"4"
+			"listposition"		"5"
 		}
+	}
+
+	"status"
+	{
+		"ypos"					"388"
+		"tall"					"80"
 	}
 }

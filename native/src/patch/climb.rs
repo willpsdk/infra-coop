@@ -4,8 +4,8 @@
 //! of a climb by name, so two climbs at once got mixed up.
 
 use super::Edit;
-use super::player::{self, HOST, PLAYERS, Vector};
-use super::{cameras, held, reading, team};
+use super::player::{self, HOST, PLAYERS};
+use super::{cameras, reading};
 use crate::{Ptr, Text, session};
 use std::ffi::CStr;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -16,6 +16,9 @@ const BOAT_ENTRY: usize = 0x0028_BE60;
 const BOAT_EXIT: usize = 0x0028_9910;
 const SEAT: usize = 0x0028_8D20;
 const SET_NAME: usize = 0x0002_C8D0;
+const FIND_BY_NAME: usize = 0x0010_ED60;
+const MOVEMENT: usize = 0x006E_C30C;
+const MOVING_PLAYER: usize = 0x04;
 // typedescription_t::inputFunc
 const INPUT: usize = 0x18;
 
@@ -50,12 +53,18 @@ type Plain = unsafe extern "thiscall" fn(Ptr);
 type Entry = unsafe extern "thiscall" fn(Ptr, Ptr, i32);
 type Exit = unsafe extern "thiscall" fn(Ptr, Ptr) -> bool;
 type Input = unsafe extern "thiscall" fn(Ptr, *mut Ptr);
+type SetName = unsafe extern "thiscall" fn(Ptr, Text);
+type Find = unsafe extern "thiscall" fn(Ptr, Ptr, Text, Ptr, Ptr, Ptr, Ptr) -> Ptr;
 
 static ENTRY_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static EXIT_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static SEAT_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static ENTRY_CAMERA: AtomicUsize = AtomicUsize::new(0);
 static EXIT_CAMERA: AtomicUsize = AtomicUsize::new(0);
+static NAME_CAMERA: AtomicUsize = AtomicUsize::new(0);
+static NAME_END: AtomicUsize = AtomicUsize::new(0);
+static FIND_CAMERA: AtomicUsize = AtomicUsize::new(0);
+static FIND_END: AtomicUsize = AtomicUsize::new(0);
 // Who is on their way into the boat.
 static BOARDING: AtomicU32 = AtomicU32::new(u32::MAX);
 
@@ -91,6 +100,30 @@ pub(super) const EDITS: &[Edit] = &[
         SEAT,
         || take_seat as *const () as usize,
         &SEAT_ORIGINAL,
+    ),
+    Edit::call(
+        0x002B_C403,
+        SET_NAME,
+        || name_part as *const () as usize,
+        &NAME_CAMERA,
+    ),
+    Edit::call(
+        0x002B_C532,
+        SET_NAME,
+        || name_part as *const () as usize,
+        &NAME_END,
+    ),
+    Edit::call(
+        0x002B_A01D,
+        FIND_BY_NAME,
+        || find_part as *const () as usize,
+        &FIND_CAMERA,
+    ),
+    Edit::call(
+        0x002B_A10C,
+        FIND_BY_NAME,
+        || find_part as *const () as usize,
+        &FIND_END,
     ),
 ];
 
@@ -171,40 +204,78 @@ pub(super) unsafe fn translate(words: Text, slot: usize) -> Text {
     own_words(unsafe { CStr::from_ptr(words) }, slot).map_or(words, CStr::as_ptr)
 }
 
-unsafe fn rename(base: usize, entity: Ptr, name: &'static CStr) {
-    type SetName = unsafe extern "thiscall" fn(Ptr, Text);
-    let set: SetName = unsafe { std::mem::transmute(base + SET_NAME) };
-    unsafe { set(entity, name.as_ptr()) };
+fn own_name(name: &CStr, slot: usize) -> Option<&'static CStr> {
+    let who = slot.checked_sub(HOST)?;
+    if name == CAMERA {
+        CAMERAS.get(who).copied()
+    } else if name == END {
+        ENDS.get(who).copied()
+    } else {
+        None
+    }
 }
 
-// Once the climb has begun. Until then the game looks for it by its own names.
-pub(super) unsafe fn begun(camera: Ptr, slot: usize) {
-    let (Some(base), Some(who)) = (player::server(), slot.checked_sub(HOST)) else {
-        return;
+unsafe fn climber() -> usize {
+    let Some(base) = player::server() else {
+        return 0;
     };
-    if who >= CAMERAS.len() || unsafe { player::name(camera) } != CAMERA {
-        return;
+    let movement = unsafe { *((base + MOVEMENT) as *const Ptr) };
+    if movement.is_null() {
+        return 0;
     }
-    let from: Vector = unsafe { player::origin(camera) };
-    let end = unsafe { held::entities(base) }
-        .into_iter()
-        .filter(|&entity| unsafe { player::name(entity) } == END)
-        .map(|entity| {
-            let far = team::distance(&unsafe { player::origin(entity) }, &from);
-            (entity, far)
-        })
-        .min_by(|a, b| a.1.total_cmp(&b.1));
-    if let Some((end, _)) = end {
-        unsafe {
-            rename(base, end, ENDS[who]);
-            rename(base, camera, CAMERAS[who]);
-        }
+    let player = unsafe { *movement.byte_add(MOVING_PLAYER).cast::<Ptr>() };
+    unsafe { player::slot_of_entity(player) }
+}
+
+unsafe fn personal(name: Text) -> Text {
+    if name.is_null() || !session::coop_active() {
+        return name;
+    }
+    let own = own_name(unsafe { CStr::from_ptr(name) }, unsafe { climber() });
+    own.map_or(name, CStr::as_ptr)
+}
+
+unsafe extern "thiscall" fn name_part(part: Ptr, name: Text) {
+    let set: SetName = unsafe { std::mem::transmute(NAME_CAMERA.load(Ordering::Acquire)) };
+    unsafe { set(part, personal(name)) };
+}
+
+unsafe extern "thiscall" fn find_part(
+    list: Ptr,
+    after: Ptr,
+    name: Text,
+    searching: Ptr,
+    activator: Ptr,
+    caller: Ptr,
+    filter: Ptr,
+) -> Ptr {
+    let find: Find = unsafe { std::mem::transmute(FIND_CAMERA.load(Ordering::Acquire)) };
+    unsafe {
+        find(
+            list,
+            after,
+            personal(name),
+            searching,
+            activator,
+            caller,
+            filter,
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_climber_has_parts_of_their_own() {
+        assert_eq!(own_name(CAMERA, 1), Some(CAMERAS[0]));
+        assert_eq!(own_name(CAMERA, 2), Some(CAMERAS[1]));
+        assert_eq!(own_name(END, 4), Some(ENDS[3]));
+        assert_eq!(own_name(END, 0), None);
+        assert_eq!(own_name(END, 5), None);
+        assert_eq!(own_name(c"computer_viewcontrol", 2), None);
+    }
 
     #[test]
     fn each_climb_is_told_about_its_own_parts() {

@@ -3,7 +3,7 @@
 //! still, and a line under the picture tells the host why.
 
 use super::player::{self, HOST, PLAYERS};
-use super::{Edit, client_base, engine_base, held};
+use super::{Edit, cameras, client_base, engine_base, held};
 use crate::{Ptr, Text, command::method, console::log, room, session};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -227,6 +227,10 @@ pub(crate) fn is_in(edict: Ptr) {
         guest.here = true;
         guest.is_in = true;
     });
+    let slot = unsafe { player::slot_of(edict) };
+    if slot > HOST && session::coop_active() {
+        unsafe { cameras::show_again(slot) };
+    }
 }
 
 // Runs whether the server stands still or not.

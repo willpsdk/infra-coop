@@ -13,8 +13,11 @@ PAGES = ROOT.parent / "assets" / "menu"
 SCREENS = "infra/scripts/screens/"
 # The walkie-talkie's models, materials and screen, by their place in the game.
 WALKIE = ROOT.parent / "assets" / "walkie"
+OUTFIT = ROOT.parent / "assets" / "outfit"
 # Where the mod remembers which microphone the player chose.
 MICROPHONE = "infra/cfg/infra_mp_microphone.txt"
+VOLUMES = "infra/cfg/infra_mp_volumes.txt"
+CHOSEN_OUTFIT = "infra/cfg/infra_mp_outfit.txt"
 # Epic's own library, unchanged, and what it needs to know about the product.
 EPIC = ROOT.parent / "assets" / "epic"
 EPIC_LIBRARY = "EOSSDK-Win32-Shipping.dll"
@@ -36,10 +39,18 @@ def page_files(game, remove):
             for page in sorted(PAGES.glob("infra_mp_*.res"))}
 
 
-def walkie_files(game, remove):
-    return {Path(game.path("infra/" + file.relative_to(WALKIE).as_posix())):
+def asset_files(folder, game, remove):
+    return {Path(game.path("infra/" + file.relative_to(folder).as_posix())):
             None if remove else file.read_bytes()
-            for file in sorted(WALKIE.rglob("*")) if file.is_file()}
+            for file in sorted(folder.rglob("*")) if file.is_file()}
+
+
+def walkie_files(game, remove):
+    return asset_files(WALKIE, game, remove)
+
+
+def outfit_files(game, remove):
+    return asset_files(OUTFIT, game, remove)
 
 
 def has_secret(settings):
@@ -81,9 +92,12 @@ def plugin_files(game, remove):
         raise ValueError(f"Unrecognized plugin DLL: {dll}")
     if remove:
         return {vdf: None, dll: None, **page_files(game, True), **walkie_files(game, True),
-                **epic_files(game, True), Path(game.path(MICROPHONE)): None}
+                **outfit_files(game, True), **epic_files(game, True),
+                Path(game.path(MICROPHONE)): None, Path(game.path(VOLUMES)): None,
+                Path(game.path(CHOSEN_OUTFIT)): None}
     return {dll: build(), vdf: manifest, **page_files(game, False),
-            **walkie_files(game, False), **epic_files(game, False)}
+            **walkie_files(game, False), **outfit_files(game, False),
+            **epic_files(game, False)}
 
 
 def installed(game):

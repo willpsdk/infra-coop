@@ -60,6 +60,7 @@ use Rule::{Inside, Through};
 const TRIGGERS: &[(&str, i32, Rule)] = &[
     // Flood door
     ("infra_c3_m1", 3_285_589, Through),
+    ("infra_c3_m3", 4_512_301, Inside),
     // The floor gives way under the sewer entrance
     ("infra_c5_m2_", 7_431_182, Through),
     // Two collapses, two flood doors
@@ -99,6 +100,7 @@ const TRIGGERS: &[(&str, i32, Rule)] = &[
     ("infra_c10_m2", 1_148_090, Through),
     ("infra_c10_m2", 1_753_826, Through),
     ("infra_c10_m2", 1_676_013, Through),
+    ("infra_c10_m3", 482_164, Inside),
 ];
 
 // Someone inside touches the trigger with every command they send.

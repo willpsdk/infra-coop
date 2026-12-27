@@ -75,8 +75,8 @@ function Install-Mod($root) {
 
 function Uninstall-Mod($root) {
     $target = Join-Path $root 'infra'
-    # The mod writes the last one itself, when a microphone is chosen.
-    foreach ($path in @($files) + 'cfg\infra_mp_microphone.txt') {
+    # The mod writes the last ones itself, when its settings are changed.
+    foreach ($path in @($files) + 'cfg\infra_mp_microphone.txt' + 'cfg\infra_mp_volumes.txt' + 'cfg\infra_mp_outfit.txt') {
         $to = Join-Path $target $path
         if (Test-Path -LiteralPath $to) { Remove-Item -LiteralPath $to -Force }
     }

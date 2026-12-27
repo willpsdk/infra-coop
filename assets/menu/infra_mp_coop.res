@@ -9,7 +9,7 @@
 		"ypos"		"250"
 		"zpos"		"0"
 		"wide"		"240"
-		"tall"		"120"
+		"tall"		"160"
 
 		"create_button"
 		{
@@ -27,12 +27,20 @@
 			"listposition"		"1"
 		}
 
+		"outfit_button"
+		{
+			"ControlName"		"CINFRAMenuItemButton"
+			"labelText"		"Outfit"
+			"command"		"coop_outfit"
+			"listposition"		"2"
+		}
+
 		"back_button"
 		{
 			"ControlName"		"CINFRAMenuItemButton"
 			"labelText"		"#GameUI_Back"
 			"command"		"play"
-			"listposition"		"2"
+			"listposition"		"3"
 		}
 	}
 
@@ -40,7 +48,7 @@
 	{
 		"ControlName"			"Label"
 		"xpos"					"95"
-		"ypos"					"400"
+		"ypos"					"430"
 		"zpos"					"-1"
 		"wide"					"700"
 		"tall"					"40"

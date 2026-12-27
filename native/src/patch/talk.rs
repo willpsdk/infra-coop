@@ -3,7 +3,10 @@
 //! `crate::talk` turns that into what each player hears.
 
 use super::player::{self, HOST, PLAYERS};
-use super::{Edit, badge, cameras, client_base, entities, passenger, radio, ride, signal};
+use super::{
+    Edit, achievements, badge, cameras, client_base, entities, outfit, passenger, radio, ride,
+    signal,
+};
 use crate::command::{method, number};
 use crate::talk::crew::{Crew, Level};
 use crate::talk::mixer::View;
@@ -17,10 +20,12 @@ use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 pub(super) mod choice;
+pub(crate) mod go;
 mod message;
 pub(super) mod post;
 mod speech;
 mod things;
+mod volumes;
 
 type Vec3 = [f32; 3];
 
@@ -117,6 +122,7 @@ struct Talk {
     set: Option<Instant>,
     introduced: Option<Instant>,
     shown: Option<Instant>,
+    dressed: Option<Instant>,
     radio_out: Option<Instant>,
 }
 
@@ -184,6 +190,7 @@ impl Talk {
             set: None,
             introduced: None,
             shown: None,
+            dressed: None,
             radio_out: None,
         }
     }
@@ -355,6 +362,11 @@ impl Talk {
             badge::know(seat.slot, card.clone());
             news.push(News::Tell(Message::Card(card).pack()));
         }
+        let outfit = outfit::own();
+        if due(&mut self.dressed, INTRODUCE) || outfit != outfit::of(seat.slot) {
+            outfit::know(seat.slot, outfit);
+            news.push(News::Tell(Message::Outfit(outfit).pack()));
+        }
         if due(&mut self.introduced, INTRODUCE)
             && let Some(id) = online::me()
         {
@@ -407,6 +419,7 @@ impl Talk {
             me,
             pressed,
             volume: self.volume,
+            loud: volumes::now(),
             headphones: self.headphones,
         };
         let things = due(&mut self.looked, LOOK).then(|| {
@@ -501,6 +514,8 @@ unsafe extern "thiscall" fn frame_stage(this: Ptr, stage: i32) {
             && let Some(base) = client_base()
         {
             badge::frame(base);
+            outfit::frame(base);
+            achievements::frame();
             let news = lock(&TALK).as_mut().map(|talk| talk.frame(base));
             // Sent without the lock, for the host's own words come right back.
             for news in news.into_iter().flatten() {
@@ -584,6 +599,12 @@ unsafe fn told(slot: usize, data: &[u8]) {
             unsafe { post::to_guests(slot, slot, data) };
             badge::know(slot, card);
         }
+        Some(Message::Outfit(outfit)) => {
+            unsafe { post::to_guests(slot, slot, data) };
+            outfit::know(slot, outfit);
+        }
+        Some(Message::Go(to)) => unsafe { go::bring(slot, usize::from(to)) },
+        Some(Message::Fetch(who)) => unsafe { go::bring(usize::from(who), slot) },
         _ => {}
     }
 }
@@ -591,9 +612,10 @@ unsafe fn told(slot: usize, data: &[u8]) {
 // To this computer, from the host or by way of them.
 fn heard(slot: usize, data: &[u8]) {
     let message = Message::unpack(data);
-    if let Some(Message::Card(card)) = message {
-        badge::know(slot, card);
-        return;
+    match message {
+        Some(Message::Card(card)) => return badge::know(slot, card),
+        Some(Message::Outfit(outfit)) => return outfit::know(slot, outfit),
+        _ => {}
     }
     let mut talk = lock(&TALK);
     let Some(talk) = talk.as_mut() else { return };

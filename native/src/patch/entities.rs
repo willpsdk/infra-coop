@@ -7,6 +7,7 @@ const ENTITIES: usize = 0x005E_5C98;
 const SLOTS: usize = 2048;
 const SLOT: usize = 16;
 const FIRST: usize = 4;
+const PLAYER: usize = 0x004E_0B2C;
 
 unsafe fn list(base: usize) -> Option<Ptr> {
     let list = unsafe { *((base + ENTITIES) as *const Ptr) };
@@ -41,5 +42,5 @@ pub(super) unsafe fn all_from(base: usize, first: usize) -> impl Iterator<Item =
 // Players have the slots with their own numbers.
 pub(super) unsafe fn in_slot(base: usize, slot: usize) -> Option<Ptr> {
     let entity = unsafe { *list(base)?.byte_add(slot * SLOT).cast::<Ptr>() };
-    (!entity.is_null()).then_some(entity)
+    (!entity.is_null() && unsafe { *entity.cast::<usize>() } == base + PLAYER).then_some(entity)
 }

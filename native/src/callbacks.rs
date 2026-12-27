@@ -107,6 +107,7 @@ pub unsafe extern "thiscall" fn level_init(_: Ptr, map: Text) {
         crate::patch::team::begin(restored);
         crate::patch::held::begin();
         radio::begin();
+        crate::patch::menu::begin();
         crate::patch::reading::begin();
         crate::patch::cameras::begin();
         crate::patch::story::begin();

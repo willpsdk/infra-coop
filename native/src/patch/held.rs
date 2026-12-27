@@ -3,7 +3,7 @@
 //! server and withheld from their owner.
 
 use super::player::{self, HOST, PLAYERS};
-use super::{Edit, radio};
+use super::{Edit, outfit, radio};
 use crate::talk::stage::Radio as Place;
 use crate::{Ptr, Text, command::method, console::log};
 use std::ffi::CStr;
@@ -104,67 +104,105 @@ const NAME: &CStr = c"mp_held";
 // Long enough for the arm to come down with the item still in it.
 const PUT_AWAY: Duration = Duration::from_millis(250);
 
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 struct Kind {
     model: &'static CStr,
     hand: &'static CStr,
     origin: [f32; 3],
     angles: [f32; 3],
+    skin: &'static CStr,
+    color: &'static CStr,
+    scale: f32,
 }
+
+const PLAIN: Kind = Kind {
+    model: c"",
+    hand: c"",
+    origin: [0.0; 3],
+    angles: [0.0; 3],
+    skin: c"0",
+    color: c"255 255 255",
+    scale: 1.0,
+};
+const SKINS: [&CStr; PLAYERS] = [c"0", c"1", c"2", c"3"];
+
+const SCALE: usize = 0x38C;
+const EF_BONEMERGE: u32 = 1;
+const MOVE_TYPE: usize = 0xDA;
+const MOVETYPE_NONE: u8 = 0;
 
 const TORCH: Kind = Kind {
     model: c"models/weapons/w_light.mdl",
     hand: c"left_hand",
     origin: [2.72, 0.65, 1.0],
     angles: [-90.0, -60.65, 0.0],
+    ..PLAIN
 };
 const CAMERA: Kind = Kind {
     model: c"models/weapons/w_camera.mdl",
     hand: c"right_hand",
     origin: [6.44, 6.9, 0.14],
     angles: [-40.29, -7.03, -17.87],
+    ..PLAIN
 };
 const PHONE: Kind = Kind {
     model: c"models/props_office/mobile_phone_001.mdl",
     hand: c"right_hand",
     origin: [2.4, 1.0, 0.5],
     angles: [0.0, 90.0, 30.0],
+    ..PLAIN
 };
 const RADIO_RIGHT: Kind = Kind {
     model: c"models/weapons/w_walkie.mdl",
     hand: c"right_hand",
     origin: [2.35, 1.14, 0.9],
     angles: [0.0, 90.0, 16.0],
+    ..PLAIN
 };
 const RADIO_LEFT: Kind = Kind {
     model: RADIO_RIGHT.model,
     hand: c"left_hand",
     origin: [2.35, 1.14, -0.9],
     angles: [0.0, 90.0, 164.0],
+    ..PLAIN
 };
 
 #[derive(Clone, Copy)]
 struct Prop {
-    kind: &'static Kind,
+    kind: Kind,
     entity: usize,
     index: usize,
     wanted: Instant,
+}
+
+impl Prop {
+    unsafe fn new(kind: Kind, entity: Ptr) -> Self {
+        Self {
+            kind,
+            entity: entity as usize,
+            // The entry index of the handle is the edict number.
+            index: (unsafe { player::handle(entity) } & 0xFFFF) as usize,
+            wanted: Instant::now(),
+        }
+    }
 }
 
 // A prop is gone only some time after it was removed. Until then whoever had it
 // in their hands must not see it, for it would be right before their eyes.
 const GONE: Duration = Duration::from_millis(500);
 
+const PROPS: usize = 4;
+
 // Per player: the left hand and the right hand.
 struct Hands {
-    props: [[Option<Prop>; 2]; PLAYERS],
+    props: [[Option<Prop>; PROPS]; PLAYERS],
     // Whose it was, its edict, and when it was removed.
     removed: Vec<(usize, usize, Instant)>,
     swept: bool,
 }
 
 static HANDS: Mutex<Hands> = Mutex::new(Hands {
-    props: [[None; 2]; PLAYERS],
+    props: [[None; PROPS]; PLAYERS],
     removed: Vec::new(),
     swept: false,
 });
@@ -179,7 +217,8 @@ unsafe fn precache() {
     }
     let add: Precache = unsafe { std::mem::transmute(method(engine, PRECACHE_MODEL)) };
     let props = [TORCH, CAMERA, PHONE, RADIO_RIGHT].map(|kind| kind.model);
-    for model in props.iter().chain(&radio::MODELS) {
+    let hands = props.into_iter().chain(radio::MODELS);
+    for model in hands.chain(outfit::models()) {
         unsafe { add(engine, model.as_ptr(), true) };
     }
 }
@@ -187,7 +226,7 @@ unsafe fn precache() {
 pub(crate) fn begin() {
     unsafe { precache() };
     if let Ok(mut hands) = HANDS.lock() {
-        hands.props = [[None; 2]; PLAYERS];
+        hands.props = [[None; PROPS]; PLAYERS];
         hands.removed.clear();
         hands.swept = false;
     }
@@ -276,7 +315,16 @@ pub(super) unsafe fn set_parent(base: usize, entity: Ptr, parent: Ptr) {
     unsafe { set(entity, parent, -1) };
 }
 
-unsafe fn create(base: usize, player: Ptr, kind: &'static Kind) -> Option<Prop> {
+unsafe fn wear(base: usize, entity: Ptr, wearer: Ptr) {
+    unsafe {
+        set_parent(base, entity, wearer);
+        entity.byte_add(MOVE_TYPE).cast::<u8>().write(MOVETYPE_NONE);
+        let effects = entity.byte_add(EFFECTS).cast::<u32>();
+        effects.write(effects.read() | EF_BONEMERGE);
+    }
+}
+
+unsafe fn create(base: usize, player: Ptr, kind: Kind) -> Option<Prop> {
     type SetAttachment = unsafe extern "thiscall" fn(Ptr, Text, Text, bool);
     type SetVector = unsafe extern "thiscall" fn(Ptr, *const [f32; 3]);
     unsafe {
@@ -287,8 +335,17 @@ unsafe fn create(base: usize, player: Ptr, kind: &'static Kind) -> Option<Prop> 
                 (c"model", kind.model),
                 (c"solid", c"0"),
                 (c"disableshadows", c"1"),
+                (c"skin", kind.skin),
+                (c"rendercolor", kind.color),
             ],
         )?;
+        entity.byte_add(SCALE).cast::<f32>().write(kind.scale);
+        if kind.hand.is_empty() {
+            wear(base, entity, player);
+            let origin: SetVector = std::mem::transmute(base + SET_ORIGIN);
+            origin(entity, &kind.origin);
+            return Some(Prop::new(kind, entity));
+        }
         set_parent(base, entity, player);
         let attach: SetAttachment = std::mem::transmute(base + SET_ATTACHMENT);
         attach(
@@ -301,13 +358,7 @@ unsafe fn create(base: usize, player: Ptr, kind: &'static Kind) -> Option<Prop> 
         origin(entity, &kind.origin);
         let angles: SetVector = std::mem::transmute(base + SET_ANGLES);
         angles(entity, &kind.angles);
-        Some(Prop {
-            kind,
-            entity: entity as usize,
-            // The entry index of the handle is the edict number.
-            index: (player::handle(entity) & 0xFFFF) as usize,
-            wanted: Instant::now(),
-        })
+        Some(Prop::new(kind, entity))
     }
 }
 
@@ -323,24 +374,39 @@ pub(super) unsafe fn item(base: usize, player: Ptr) -> &'static CStr {
     }
 }
 
-unsafe fn wanted(base: usize, slot: usize, player: Ptr) -> [Option<&'static Kind>; 2] {
+unsafe fn wanted(base: usize, slot: usize, player: Ptr) -> [Option<Kind>; PROPS] {
     let effects = unsafe { *player.byte_add(EFFECTS).cast::<u8>() };
     if !unsafe { player::alive(player) } || effects & EF_NODRAW != 0 {
-        return [None, None];
+        return [None; PROPS];
     }
     let torch = effects & EF_DIMLIGHT != 0;
     let right = match unsafe { item(base, player) }.to_bytes() {
-        b"infra_camera" => Some(&CAMERA),
-        b"infra_phone" => Some(&PHONE),
+        b"infra_camera" => Some(CAMERA),
+        b"infra_phone" => Some(PHONE),
         _ => None,
     };
     // The radio is only ever in a hand that holds nothing else.
     let radio = radio::shown(slot).0;
+    let outfit = outfit::of(slot);
     [
         torch
-            .then_some(&TORCH)
-            .or((radio == Place::Left).then_some(&RADIO_LEFT)),
-        right.or((radio == Place::Right).then_some(&RADIO_RIGHT)),
+            .then_some(TORCH)
+            .or((radio == Place::Left).then_some(RADIO_LEFT)),
+        right.or((radio == Place::Right).then_some(RADIO_RIGHT)),
+        outfit.lanyard().map(|model| Kind {
+            model,
+            skin: SKINS[slot - 1],
+            ..PLAIN
+        }),
+        outfit.hat().map(|hat| Kind {
+            model: hat.model,
+            hand: outfit::HEAD_NAME,
+            origin: hat.origin,
+            angles: hat.angles,
+            skin: hat.skin,
+            color: hat.color,
+            scale: hat.scale,
+        }),
     ]
 }
 
@@ -360,7 +426,7 @@ pub(crate) fn frame() {
     removed.retain(|(_, _, at)| now.duration_since(*at) < GONE);
     for (slot, props) in player::slots().zip(props) {
         let player = unsafe { player::connected(slot) };
-        let kinds = player.map_or([None, None], |p| unsafe { wanted(base, slot, p) });
+        let kinds = player.map_or([None; PROPS], |p| unsafe { wanted(base, slot, p) });
         for (prop, kind) in props.iter_mut().zip(kinds) {
             if let Some(current) = prop {
                 let entity = unsafe { still_there(current) };

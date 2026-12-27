@@ -46,6 +46,22 @@ pub fn coop_active() -> bool {
     })
 }
 
+pub fn story_active() -> bool {
+    SESSION.lock().is_ok_and(|session| {
+        session
+            .as_ref()
+            .is_some_and(|s| s.capacity == 1 && !s.map.is_empty() && s.map != "main_menu")
+    })
+}
+
+pub fn has_map() -> bool {
+    SESSION.lock().is_ok_and(|session| {
+        session
+            .as_ref()
+            .is_some_and(|s| !s.map.is_empty() && s.map != "pending")
+    })
+}
+
 pub fn has_player(id: usize) -> bool {
     SESSION.lock().is_ok_and(|session| {
         session

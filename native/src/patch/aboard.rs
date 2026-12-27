@@ -2,7 +2,7 @@
 //! someone is not in it gets the click of a locked button, and it stays there.
 
 use super::player::{self, Vector};
-use super::ride;
+use super::{ride, team};
 use crate::{Ptr, console::log, session};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -42,8 +42,15 @@ const BUTTONS: &[(&str, i32)] = &[
     ("infra_c10_m2", 1_262_292),
 ];
 
-fn is_listed(map: &[u8], id: i32) -> bool {
-    BUTTONS.iter().any(|(start, wanted)| {
+const CARS: &[(&str, i32)] = &[
+    ("infra_c1_m1_office", 3_478_565),
+    ("infra_c5_m2b", 14_840_039),
+    ("infra_c8_m8", 2_825_831),
+];
+const NEARBY: f32 = 300.0;
+
+fn is_listed(list: &[(&str, i32)], map: &[u8], id: i32) -> bool {
+    list.iter().any(|(start, wanted)| {
         *wanted == id
             && map
                 .get(..start.len())
@@ -100,12 +107,21 @@ unsafe fn must_wait(button: Ptr, activator: Ptr) -> bool {
     }
     let id = unsafe { *button.byte_add(HAMMER_ID).cast::<i32>() };
     let slot = unsafe { player::slot_of_entity(activator) };
-    if slot == 0 || !is_listed(unsafe { player::map() }.to_bytes(), id) {
+    let map = unsafe { player::map() }.to_bytes();
+    let car = is_listed(CARS, map, id);
+    if slot == 0 || !car && !is_listed(BUTTONS, map, id) {
         return false;
     }
+    let is_here = |other| unsafe {
+        if car {
+            team::distance(&player::origin(other), &player::origin(activator)) < NEARBY
+        } else {
+            is_aboard(button, other)
+        }
+    };
     // Nobody waits for the dead.
     let missing = unsafe { player::others(slot) }
-        .any(|(_, other)| unsafe { player::alive(other) && !is_aboard(button, other) });
+        .any(|(_, other)| unsafe { player::alive(other) } && !is_here(other));
     if !missing {
         return false;
     }
@@ -138,10 +154,10 @@ mod tests {
 
     #[test]
     fn only_lift_buttons_wait() {
-        assert!(is_listed(b"INFRA_c2_m1_reserve1", 2_697_179));
-        assert!(!is_listed(b"infra_c2_m2_reserve2", 2_697_179));
-        assert!(is_listed(b"infra_c7_m1b_skyscraper", 4_252_021));
-        assert!(!is_listed(b"infra_c7_m1_servicetunnel", 4_252_021));
+        assert!(is_listed(BUTTONS, b"INFRA_c2_m1_reserve1", 2_697_179));
+        assert!(!is_listed(BUTTONS, b"infra_c2_m2_reserve2", 2_697_179));
+        assert!(is_listed(BUTTONS, b"infra_c7_m1b_skyscraper", 4_252_021));
+        assert!(!is_listed(BUTTONS, b"infra_c7_m1_servicetunnel", 4_252_021));
     }
 
     #[test]

@@ -1,5 +1,4 @@
-use super::{Memory, Ptr, Quat, Vec3, field};
-use std::ffi::CStr;
+use super::{Memory, Quat, Vec3};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -39,32 +38,6 @@ pub(super) fn ease(player: usize, ducked: bool) -> f32 {
     let updated = now;
     stances.keep(player, Stance { progress, updated });
     smooth(progress)
-}
-
-// Only modify initialized bones on the INFRA Bip001 rig. Other player models
-// can have a different skeleton even when they share the same activity names.
-pub(super) unsafe fn supports(hdr: Ptr, mask: u32) -> bool {
-    let model = unsafe { field::<Ptr>(hdr, 0) };
-    if model.is_null() || unsafe { field::<i32>(model, 0x9C) } < 21 {
-        return false;
-    }
-
-    let offset = unsafe { field::<u32>(model, 0xA0) } as usize;
-    let bones = unsafe { model.byte_add(offset) };
-    for (index, name) in [
-        (0, c"Bip001_root"),
-        (3, c"Bip001 L Thigh"),
-        (20, c"Bip001 R Hand"),
-    ] {
-        let bone = unsafe { bones.byte_add(index * 216) };
-        let label = unsafe { bone.byte_add(field::<u32>(bone, 0) as usize) };
-        if unsafe { CStr::from_ptr(label.cast()) } != name {
-            return false;
-        }
-    }
-    // Every pose moves the root. A pass that only wants attachments leaves the
-    // legs out, and writing to a bone that nobody asked for changes nothing.
-    unsafe { field::<u32>(bones, 160) & mask != 0 }
 }
 
 // Post-multiply the blended local quaternion by a rotation about the joint's Z axis.

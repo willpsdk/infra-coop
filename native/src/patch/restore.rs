@@ -52,7 +52,7 @@ unsafe extern "system" fn rejoin(_: Ptr, _: u32, id: usize, _: u32) {
         && let Some(address) = unsafe { retry::server_address(base, client as Ptr) }
     {
         log("connect: the host restarted, joining again");
-        retry::connect(&address);
+        retry::follow(&address);
     }
 }
 type Closing = unsafe extern "thiscall" fn(Ptr, Text);

@@ -207,6 +207,12 @@ const CLIENT: ModuleSpec = ModuleSpec {
     size_of_image: 0x0085_F000,
 };
 
+const MATCHMAKING: ModuleSpec = ModuleSpec {
+    name: c"matchmaking.dll",
+    timestamp: 0x59D7_B68D,
+    size_of_image: 0x0008_6000,
+};
+
 const BITS_5: &[u8] = &5i32.to_le_bytes();
 const BITS_0: &[u8] = &0i32.to_le_bytes();
 const SPROP_CELL_COORD: &[u8] = &0x0001_0000u32.to_le_bytes();
@@ -216,6 +222,7 @@ const ACT_IDLE: i32 = 1;
 const ACT_WALK: i32 = 6;
 
 mod aboard;
+mod achievements;
 pub(crate) mod badge;
 mod button;
 mod calls;
@@ -223,19 +230,25 @@ pub(crate) mod cameras;
 mod character;
 mod climb;
 pub(crate) mod computer;
+mod covers;
 mod cutters;
 mod doors;
+mod earshot;
 mod entities;
+mod flames;
 mod flashlight;
 pub(crate) mod held;
 mod lost;
 pub(crate) mod menu;
+mod microphones;
 mod network;
+mod outfit;
 mod partner;
 mod passenger;
 mod phone;
 pub(crate) mod player;
 mod pose;
+mod radiation;
 pub(crate) mod radio;
 pub(crate) mod reading;
 pub(crate) mod restore;
@@ -408,6 +421,11 @@ const PATCHES: &[PatchSpec] = &[
         id: "anim-character",
         module: CLIENT,
         edits: character::EDITS,
+    },
+    PatchSpec {
+        id: "outfits",
+        module: CLIENT,
+        edits: outfit::EDITS,
     },
     PatchSpec {
         id: "partner-flashlight",
@@ -585,6 +603,31 @@ const PATCHES: &[PatchSpec] = &[
         edits: story::EDITS,
     },
     PatchSpec {
+        id: "covers",
+        module: SERVER,
+        edits: covers::EDITS,
+    },
+    PatchSpec {
+        id: "flames",
+        module: SERVER,
+        edits: flames::EDITS,
+    },
+    PatchSpec {
+        id: "earshot",
+        module: SERVER,
+        edits: earshot::EDITS,
+    },
+    PatchSpec {
+        id: "microphones",
+        module: SERVER,
+        edits: microphones::EDITS,
+    },
+    PatchSpec {
+        id: "radiation",
+        module: SERVER,
+        edits: radiation::EDITS,
+    },
+    PatchSpec {
         id: "wait-for-both",
         module: SERVER,
         edits: together::EDITS,
@@ -608,6 +651,16 @@ const PATCHES: &[PatchSpec] = &[
         id: "bolt-cutters",
         module: SERVER,
         edits: cutters::EDITS,
+    },
+    PatchSpec {
+        id: "achievements",
+        module: MATCHMAKING,
+        edits: achievements::RULE,
+    },
+    PatchSpec {
+        id: "shared-achievements",
+        module: SERVER,
+        edits: achievements::SHARED,
     },
     PatchSpec {
         id: "coop-button",

@@ -37,7 +37,12 @@ struct Join {
     // The server or the menu's game ended it, not the player.
     cut: bool,
     silent: u32,
+    follow: Option<Instant>,
+    asked: i32,
 }
+
+const FOLLOW: Duration = Duration::from_secs(120);
+const ADRIFT: Duration = Duration::from_secs(8);
 
 static JOIN: Mutex<Option<Join>> = Mutex::new(None);
 
@@ -58,7 +63,11 @@ fn step(join: &mut Option<Join>, view: &View, blamed: bool, now: Instant) -> Opt
     if let Some(address) = remote
         && view.signon > 0
     {
-        let unanswered = view.signon < CONNECTED && view.attempts >= UNANSWERED;
+        let following = join
+            .as_ref()
+            .and_then(|join| join.follow)
+            .is_some_and(|until| now < until);
+        let unanswered = !following && view.signon < CONNECTED && view.attempts >= UNANSWERED;
         if view.signon >= SPAWNED || unanswered {
             *join = None;
             return None;
@@ -66,6 +75,7 @@ fn step(join: &mut Option<Join>, view: &View, blamed: bool, now: Instant) -> Opt
         match join {
             Some(join) if join.address == address => {
                 join.lost = None;
+                join.asked = view.attempts;
                 join.silent = if view.signon == CONNECTED {
                     join.silent + 1
                 } else {
@@ -84,13 +94,17 @@ fn step(join: &mut Option<Join>, view: &View, blamed: bool, now: Instant) -> Opt
                     lost: None,
                     cut: false,
                     silent: 0,
+                    follow: None,
+                    asked: view.attempts,
                 });
             }
         }
         return None;
     }
     let current = join.as_mut()?;
+    let following = current.follow.is_some_and(|until| now < until);
     let lost = *current.lost.get_or_insert_with(|| {
+        current.cut |= following && current.asked >= UNANSWERED;
         // The menu's game can also have taken the client over.
         current.cut |= blamed || (view.signon > 0 && remote.is_none());
         now
@@ -98,7 +112,7 @@ fn step(join: &mut Option<Join>, view: &View, blamed: bool, now: Instant) -> Opt
     if now.duration_since(lost) < PAUSE {
         return None;
     }
-    if current.retries >= RETRIES || !current.cut {
+    if current.retries >= RETRIES && !following || !current.cut {
         *join = None;
         return None;
     }
@@ -116,6 +130,47 @@ pub(super) fn closed(signon: i32) {
         && let Some(join) = join.as_mut()
     {
         join.cut = true;
+    }
+}
+
+pub(super) fn follow(address: &str) {
+    if let Ok(mut join) = JOIN.lock() {
+        *join = Some(Join {
+            address: address.into(),
+            retries: 0,
+            lost: None,
+            cut: true,
+            silent: 0,
+            follow: Some(Instant::now() + FOLLOW),
+            asked: 0,
+        });
+    }
+    connect(address);
+}
+
+#[derive(Debug, PartialEq)]
+struct Drift {
+    guest: bool,
+    since: Option<Instant>,
+}
+
+static DRIFT: Mutex<Drift> = Mutex::new(Drift {
+    guest: false,
+    since: None,
+});
+
+impl Drift {
+    fn step(&mut self, view: &View, elsewhere: bool, now: Instant) -> bool {
+        if view.signon > 0 || elsewhere {
+            self.since = None;
+            self.guest = !elsewhere
+                && (self.guest || view.signon >= SPAWNED && view.address.is_some_and(is_remote));
+            return false;
+        }
+        let since = *self.since.get_or_insert(now);
+        let adrift = self.guest && now.duration_since(since) >= ADRIFT;
+        self.guest &= !adrift;
+        adrift
     }
 }
 
@@ -177,6 +232,7 @@ fn client() -> Option<(usize, Ptr)> {
 
 // Runs on the main thread, from the game's own message loop.
 unsafe extern "system" fn poll(_: Ptr, _: u32, _: usize, _: u32) {
+    crate::command::spare_memory();
     room::tick();
     menu::tick();
     radio::screen::tick();
@@ -195,6 +251,13 @@ unsafe extern "system" fn poll(_: Ptr, _: u32, _: usize, _: u32) {
         }
         step(&mut join, &view, recent_shutdown(BLAME), Instant::now())
     });
+    let adrift = DRIFT
+        .lock()
+        .is_ok_and(|mut drift| drift.step(&view, session::has_map(), Instant::now()));
+    if adrift && again.is_none() {
+        log("connect: the game is over, back to the menu");
+        player::queue(c"disconnect;map_background main_menu\n");
+    }
     if let Some(address) = again {
         log("connect: the join was cut short, trying again");
         connect(&address);
@@ -271,6 +334,55 @@ mod tests {
             }
         }
         assert_eq!(made, RETRIES);
+    }
+
+    #[test]
+    fn a_host_who_loads_for_long_is_followed() {
+        let now = Instant::now();
+        let mut join = Some(Join {
+            address: HOST.into(),
+            retries: 0,
+            lost: None,
+            cut: true,
+            silent: 0,
+            follow: Some(now + FOLLOW),
+            asked: 0,
+        });
+        let mut time = now;
+        for _ in 0..8 {
+            step(&mut join, &view(1, 4, HOST), false, time);
+            assert_eq!(step(&mut join, &view(0, 4, HOST), false, time), None);
+            time += PAUSE;
+            let again = step(&mut join, &view(0, 4, HOST), false, time);
+            assert_eq!(again, Some(HOST.into()));
+        }
+        step(&mut join, &view(1, 1, HOST), false, time);
+        step(&mut join, &view(0, 1, HOST), false, time);
+        assert_eq!(
+            step(&mut join, &view(0, 1, HOST), false, time + PAUSE),
+            None
+        );
+        assert_eq!(join, None);
+    }
+
+    #[test]
+    fn a_guest_without_a_game_goes_to_the_menu_once() {
+        let now = Instant::now();
+        let mut drift = Drift {
+            guest: false,
+            since: None,
+        };
+        assert!(!drift.step(&view(0, 0, HOST), false, now));
+        assert!(!drift.step(&view(0, 0, HOST), false, now + ADRIFT));
+        drift.step(&view(6, 1, HOST), false, now);
+        assert!(!drift.step(&view(0, 1, HOST), false, now));
+        assert!(!drift.step(&view(1, 1, HOST), false, now + ADRIFT));
+        assert!(!drift.step(&view(0, 1, HOST), false, now + ADRIFT));
+        assert!(drift.step(&view(0, 1, HOST), false, now + ADRIFT * 2));
+        assert!(!drift.step(&view(0, 1, HOST), false, now + ADRIFT * 4));
+        drift.step(&view(6, 1, HOST), false, now);
+        drift.step(&view(0, 1, HOST), true, now);
+        assert!(!drift.step(&view(0, 1, HOST), false, now + ADRIFT));
     }
 
     #[test]

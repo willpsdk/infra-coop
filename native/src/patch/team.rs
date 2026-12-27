@@ -1,7 +1,9 @@
-use super::{Edit, cameras, lost, spawns};
+use super::lost::{self, Lost};
+use super::{Edit, cameras, spawns};
 use crate::patch::player::{self, HOST, PLAYERS, Vector};
 use crate::{Ptr, Text, checkpoint, command::method, console::log, session};
 use std::collections::VecDeque;
+use std::ffi::CString;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -14,6 +16,9 @@ const FIND_LANDMARK: usize = 0x0022_D5E0;
 const CHANGE_NOW: usize = 0x0023_8FE0;
 // CBaseEntity::m_hGroundEntity
 const GROUND: usize = 0x158;
+const ABS_VELOCITY: usize = 0x16C;
+const VELOCITY: usize = 0x1E4;
+const FALLING: usize = 0x918;
 const AMMO: usize = 0x750;
 const SET_LOCAL_ANGLES: usize = 0x000B_E420;
 const SNAP_EYE_ANGLES: usize = 0x001A_E890;
@@ -31,7 +36,7 @@ const ON_GROUND: i32 = 1;
 const DUCKING: i32 = 2;
 const PLAYER_HEIGHT: f32 = 73.0;
 // A team that dies again this soon after reloading is stuck with a bad save.
-const DOOMED: Duration = Duration::from_secs(30);
+const DOOMED: Duration = Duration::from_secs(10);
 const DOOMED_LIMIT: u32 = 2;
 
 // A player's hull is 32 units wide. Lifts have no room to spare.
@@ -159,22 +164,23 @@ struct Team {
     wiped: Option<Instant>,
     // Set while a wipe is being left alone instead of reloaded.
     stuck: bool,
+    restored: bool,
 }
 
-// The last reload after a wipe, and how many in a row followed quickly. Lives
-// outside `Team`, which every level start resets.
-static RELOADS: Mutex<Option<(Instant, u32)>> = Mutex::new(None);
+// How many wipes in a row came right after a reload. Lives outside `Team`, which
+// every level start resets.
+static DOOMS: AtomicU32 = AtomicU32::new(0);
 
-fn may_reload(last: &mut Option<(Instant, u32)>, now: Instant) -> bool {
-    let quick = match *last {
-        Some((when, quick)) if now.duration_since(when) < DOOMED => quick + 1,
-        _ => 0,
-    };
-    if quick >= DOOMED_LIMIT {
+fn is_doomed(dooms: &AtomicU32, played: Option<Duration>) -> bool {
+    if played.is_none_or(|played| played >= DOOMED) {
+        dooms.store(0, Ordering::Release);
         return false;
     }
-    *last = Some((now, quick));
-    true
+    let doomed = dooms.fetch_add(1, Ordering::AcqRel) + 1 >= DOOMED_LIMIT;
+    if doomed {
+        dooms.store(0, Ordering::Release);
+    }
+    doomed
 }
 
 static TEAM: Mutex<Team> = Mutex::new(Team {
@@ -187,6 +193,7 @@ static TEAM: Mutex<Team> = Mutex::new(Team {
     started: false,
     wiped: None,
     stuck: false,
+    restored: false,
 });
 
 // A new map is starting. A restored one already is the checkpoint.
@@ -203,6 +210,7 @@ pub(crate) fn begin(restored: bool) {
             started: restored,
             wiped: None,
             stuck: false,
+            restored,
         };
     }
 }
@@ -330,6 +338,30 @@ unsafe fn place(entity: Ptr, anchor: Ptr, accept: impl Fn() -> bool) -> bool {
         unsafe { set(entity, &from) };
     }
     found
+}
+
+pub(super) unsafe fn join(entity: Ptr, anchor: Ptr) -> bool {
+    let Some(base) = player::server() else {
+        return false;
+    };
+    let mut spots = unsafe { spots(entity, anchor) };
+    if !unsafe { has_room(entity, anchor) } {
+        spots.pop();
+    }
+    let Some(spot) = spots.first() else {
+        return false;
+    };
+    let set: player::SetVector = unsafe { std::mem::transmute(base + player::SET_LOCAL_ORIGIN) };
+    unsafe {
+        entity
+            .byte_add(ABS_VELOCITY)
+            .cast::<Vector>()
+            .write([0.0; 3]);
+        entity.byte_add(VELOCITY).cast::<Vector>().write([0.0; 3]);
+        entity.byte_add(FALLING).cast::<f32>().write(0.0);
+        set(entity, spot);
+    }
+    true
 }
 
 // Someone alive to appear beside, the host if possible.
@@ -495,7 +527,7 @@ unsafe fn gather(landmark: Text) {
     }
 }
 
-fn request_save() {
+pub(super) fn request_save() {
     if let Ok(mut team) = TEAM.lock() {
         team.save = true;
     }
@@ -553,14 +585,14 @@ pub(crate) fn frame() {
         .iter()
         .flatten()
         .all(|&p| unsafe { player::alive(p) });
-    let lost = unsafe { lost::is_lost() };
-    let over = if lost {
-        !all_alive
-    } else {
-        !players
+    let lost = unsafe { lost::state() };
+    let over = match lost {
+        Lost::Now => true,
+        Lost::UntilADeath => !all_alive,
+        Lost::No => !players
             .iter()
             .flatten()
-            .any(|&p| unsafe { player::alive(p) })
+            .any(|&p| unsafe { player::alive(p) }),
     };
 
     let Ok(mut team) = TEAM.lock() else { return };
@@ -607,19 +639,32 @@ pub(crate) fn frame() {
         team.wiped = None;
         team.save = false;
         if !checkpoint::ready() {
+            team.stuck = true;
+            drop(team);
+            if lost == Lost::Now {
+                unsafe { restart() };
+            }
             return;
         }
-        let allowed = RELOADS
-            .lock()
-            .is_ok_and(|mut last| may_reload(&mut last, now));
-        team.stuck = !allowed;
+        let since = team.both_in.or(team.host_in);
+        let played = since
+            .filter(|_| team.restored)
+            .map(|since| wiped.duration_since(since));
+        let doomed = is_doomed(&DOOMS, played);
+        let back = doomed && checkpoint::go_back();
+        team.stuck = doomed && !back && lost != Lost::Now;
+        let stuck = team.stuck;
         drop(team);
-        if allowed {
-            log("team: loading the last checkpoint");
-            player::queue(c"mp_load\n");
-        } else {
+        if stuck {
             log("team: the checkpoint keeps killing you, so it was not reloaded");
+            return;
         }
+        log(if back {
+            "team: the checkpoint keeps killing you, loading the one before"
+        } else {
+            "team: loading the last checkpoint"
+        });
+        player::queue(c"mp_load\n");
         return;
     }
 
@@ -629,7 +674,7 @@ pub(crate) fn frame() {
         .flatten()
         .all(|&p| unsafe { player::flags(p) } & ON_GROUND != 0);
     if team.save
-        && !lost
+        && lost == Lost::No
         && all_alive
         && all_standing
         && !unsafe { cameras::running() }
@@ -639,6 +684,14 @@ pub(crate) fn frame() {
         team.saved = Some(now);
         drop(team);
         player::queue(c"mp_save\n");
+    }
+}
+
+unsafe fn restart() {
+    let map = unsafe { player::map() }.to_string_lossy();
+    if let Ok(command) = CString::new(format!("map {map}\n")) {
+        log("team: no checkpoint yet, starting the level again");
+        player::queue(&command);
     }
 }
 
@@ -657,12 +710,13 @@ mod tests {
 
     #[test]
     fn a_save_that_keeps_killing_is_not_reloaded_forever() {
-        let start = Instant::now();
-        let after = |seconds| start + Duration::from_secs(seconds);
-        let mut last = None;
-        assert!(may_reload(&mut last, after(0)));
-        assert!(may_reload(&mut last, after(5)));
-        assert!(!may_reload(&mut last, after(10)));
-        assert!(may_reload(&mut last, after(60)));
+        let dooms = AtomicU32::new(0);
+        let played = |seconds| Some(Duration::from_secs(seconds));
+        assert!(!is_doomed(&dooms, None));
+        assert!(!is_doomed(&dooms, played(2)));
+        assert!(is_doomed(&dooms, played(2)));
+        assert!(!is_doomed(&dooms, played(2)));
+        assert!(!is_doomed(&dooms, played(20)));
+        assert!(!is_doomed(&dooms, played(2)));
     }
 }

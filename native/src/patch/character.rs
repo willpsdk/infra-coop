@@ -1,10 +1,11 @@
 use super::player::{self, PLAYERS};
-use super::{Edit, entities, talk};
+use super::{Edit, entities, outfit, talk};
 use crate::Ptr;
 use crate::talk::stage::Radio as Place;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod arms;
+mod rig;
 mod stance;
 
 type Vec3 = [f32; 3];
@@ -101,20 +102,35 @@ unsafe extern "thiscall" fn blend(
     {
         return;
     }
-    if !unsafe { stance::supports(hdr, mask) } {
+    let Some(rig) = (unsafe { rig::of(hdr) }) else {
+        return;
+    };
+    let joints = outfit::Joints {
+        model: rig.model,
+        hands: [rig.order[16], rig.order[20]],
+        head: rig.order[12],
+    };
+    unsafe { outfit::drawn(player, joints) };
+    if !unsafe { rig.wanted(0, mask) } {
         return;
     }
     let flags = unsafe { field::<u8>(player, FLAGS) };
     let ducked = flags & (ON_GROUND | DUCKING) == (ON_GROUND | DUCKING);
     let amount = stance::ease(player as usize, ducked);
+    let mut joints = rig.order.map(|bone| unsafe { *rot.add(bone) });
     if amount > 0.0 {
-        let joints = unsafe { std::slice::from_raw_parts_mut(rot, 21) };
-        stance::crouch(unsafe { &mut *pos }, joints, amount);
+        stance::crouch(unsafe { &mut *pos.add(rig.order[0]) }, &mut joints, amount);
     }
     let base = addr - BLEND;
     let (torch, item) = unsafe { holding(base, player) };
     let radio = player::slots()
         .find(|&slot| unsafe { entities::in_slot(base, slot) } == Some(player))
         .map_or((Place::None, false), talk::radio);
-    unsafe { arms::apply(player as usize, torch, item, radio, hdr, mask, rot) };
+    let wanted = |joint| unsafe { rig.wanted(joint, mask) };
+    let shoulders = if rig.woman { arms::WOMAN } else { arms::MAN };
+    let holds = arms::targets(torch, item, radio);
+    arms::apply(player as usize, holds, shoulders, wanted, &mut joints);
+    for (bone, joint) in rig.order.into_iter().zip(joints) {
+        unsafe { *rot.add(bone) = joint };
+    }
 }
