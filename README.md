@@ -1,7 +1,6 @@
 # INFRA Co-op
 
-Play the story of [INFRA](https://store.steampowered.com/app/251110/) with a friend.
-For the Steam version.
+Play the story of [INFRA](https://store.steampowered.com/app/251110/) with a other people!
 
 ## Install
 
