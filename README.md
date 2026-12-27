@@ -26,9 +26,9 @@ Mark's model.
 
 # AI USAGE DISCALMER
 
-AI was used in this project, we had to. Otherwise it would take years to get basic features out to you! We are fans of this game and want the best for its community, not some half-arsed mod with nothing working.
-Below is what wasn't made with AI and has been written by a human!
+AI-assisted tools were used during the development of this mod to help us build and ship core features faster. We are dedicated fans of the game and wanted to deliver a complete, functional experience rather than keeping everyone waiting for years.
+All AI-generated code has been reviewed, tested, and integrated into the project by hand. However, the following core systems were built completely from scratch without AI:
 
-- SteamP2P networking implementation
-- Radio Implementation
-- Mark's Hand poses for player representation!
+• SteamP2P networking implementation
+• Radio implementation
+• Mark's hand poses for player representation
