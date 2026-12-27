@@ -1,4 +1,5 @@
 use super::{CLIENT_COUNT, Edit, RESTORED};
+use crate::patch::player::PLAYERS;
 use crate::{Ptr, command::method, console::log};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -39,7 +40,8 @@ struct Methods {
 struct Recipients {
     methods: &'static Methods,
     reliable: bool,
-    host: bool,
+    count: usize,
+    slots: [i32; PLAYERS],
 }
 
 unsafe extern "thiscall" fn reliable(this: Ptr) -> bool {
@@ -47,15 +49,15 @@ unsafe extern "thiscall" fn reliable(this: Ptr) -> bool {
 }
 
 unsafe extern "thiscall" fn count(this: Ptr) -> i32 {
-    unsafe { (*this.cast::<Recipients>()).host as i32 }
+    unsafe { (*this.cast::<Recipients>()).count as i32 }
 }
 
 extern "thiscall" fn not_init(_: Ptr) -> bool {
     false
 }
 
-extern "thiscall" fn host_index(_: Ptr, _: i32) -> i32 {
-    1
+unsafe extern "thiscall" fn index(this: Ptr, i: i32) -> i32 {
+    unsafe { (*this.cast::<Recipients>()).slots[i as usize] }
 }
 
 static METHODS: Methods = Methods {
@@ -63,10 +65,11 @@ static METHODS: Methods = Methods {
     reliable,
     init: not_init,
     count,
-    index: host_index,
+    index,
 };
 
-unsafe fn without_guest(filter: Ptr) -> Option<Recipients> {
+// The players in the filter who have a client, if that leaves someone out.
+unsafe fn without_absent(filter: Ptr, clients: i32) -> Option<Recipients> {
     let init: Flag = unsafe { std::mem::transmute(method(filter, 2)) };
     if unsafe { init(filter) } {
         return None;
@@ -74,21 +77,26 @@ unsafe fn without_guest(filter: Ptr) -> Option<Recipients> {
 
     let size: Count = unsafe { std::mem::transmute(method(filter, 3)) };
     let index: Index = unsafe { std::mem::transmute(method(filter, 4)) };
-    let mut host = false;
-    let mut guest = false;
+    let (mut slots, mut count, mut absent) = ([0; PLAYERS], 0, false);
     for i in 0..unsafe { size(filter) } {
-        match unsafe { index(filter, i) } {
-            1 => host = true,
-            2 => guest = true,
-            _ => return None,
+        let slot = unsafe { index(filter, i) };
+        if !(1..=PLAYERS as i32).contains(&slot) {
+            return None;
+        }
+        if slot > clients {
+            absent = true;
+        } else {
+            *slots.get_mut(count)? = slot;
+            count += 1;
         }
     }
 
     let flag: Flag = unsafe { std::mem::transmute(method(filter, 1)) };
-    guest.then(|| Recipients {
+    absent.then(|| Recipients {
         methods: &METHODS,
         reliable: unsafe { flag(filter) },
-        host,
+        count,
+        slots,
     })
 }
 
@@ -96,8 +104,9 @@ unsafe extern "thiscall" fn message_end(engine: Ptr) {
     let addr = ORIGINAL.load(Ordering::Acquire);
     let original: MessageEnd = unsafe { std::mem::transmute(addr) };
     let base = addr - END;
+    let clients = unsafe { *((base + CLIENT_COUNT) as *const i32) };
     if !RESTORED.load(Ordering::Acquire)
-        || unsafe { *((base + CLIENT_COUNT) as *const i32) } != 1
+        || clients >= PLAYERS as i32
         || unsafe { *((base + IN_MESSAGE) as *const u8) } == 0
     {
         return unsafe { original(engine) };
@@ -106,7 +115,7 @@ unsafe extern "thiscall" fn message_end(engine: Ptr) {
     let current = (base + FILTER) as *mut Ptr;
     let filter = unsafe { *current };
     if !filter.is_null()
-        && let Some(mut recipients) = unsafe { without_guest(filter) }
+        && let Some(mut recipients) = unsafe { without_absent(filter, clients) }
     {
         let temporary = (&raw mut recipients).cast();
         unsafe {
@@ -117,7 +126,7 @@ unsafe extern "thiscall" fn message_end(engine: Ptr) {
             }
         }
         if !REPORTED.swap(true, Ordering::Relaxed) {
-            log("checkpoint: excluded absent guest from message recipients");
+            log("checkpoint: excluded absent guests from message recipients");
         }
         return;
     }

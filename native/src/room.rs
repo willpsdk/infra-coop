@@ -1,11 +1,8 @@
-//! A co-op room: a lobby for two on Steam or Epic, found through a short code. The host's
-//! game and its connection live on their own, the room only introduces the two
-//! players to each other and tells the guest when there is a game to join.
-
 use crate::console::log;
 use crate::epic;
 use crate::online::{self, Call, Refusal, SteamId};
-use crate::patch::{player, restore::retry};
+use crate::patch::player::{self, PLAYERS};
+use crate::patch::restore::retry;
 use crate::steam;
 use std::collections::hash_map::RandomState;
 use std::ffi::CStr;
@@ -14,22 +11,18 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-// Both players need a mod that speaks the same way.
-const VERSION: &str = "1";
+const VERSION: &str = "3";
+const OTHER_VERSION: &str = "The host has a different version of the co-op mod.";
 const KEY_VERSION: &CStr = c"infra_mp";
 const KEY_CODE: &CStr = c"infra_mp_code";
 const KEY_GAME: &CStr = c"infra_mp_game";
 const KEY_HOST: &CStr = c"infra_mp_host";
 
-// Two games on one account count as a single player, so both would wait for a
-// partner who never comes.
-const SAME_ACCOUNT: &str = "Both games are on the same account. Each player needs their own.";
+const SAME_ACCOUNT: &str = "That room was made on your own account. Each player needs their own.";
 const NO_SUCH_ROOM: &str = "There is no open room with that code.";
 pub(crate) const CODE_LENGTH: usize = 6;
-// No characters that are easy to mix up.
 const LETTERS: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 
-// Stands for the host's Steam account where the engine wants an address.
 pub(crate) const HOST_ADDRESS: &str = "0.0.0.1:1";
 
 static HOSTING: AtomicBool = AtomicBool::new(false);
@@ -56,8 +49,7 @@ struct Room {
     host: SteamId,
     me: SteamId,
     code: String,
-    partner: Option<(SteamId, String)>,
-    // The host's game, and the last one the guest was sent to.
+    others: Vec<(SteamId, String)>,
     game: u32,
     joined: u32,
 }
@@ -65,13 +57,11 @@ struct Room {
 struct State {
     phase: Phase,
     problem: &'static str,
-    // How many games this host has started.
     games: u32,
     serving: bool,
     stopped: Option<Instant>,
 }
 
-// What a guest has to do next.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Step {
     Stay,
@@ -79,10 +69,8 @@ enum Step {
     GoBack,
 }
 
-// A host without a map for this long has not just changed the level.
 const STOPPED: Duration = Duration::from_secs(30);
 
-// What the menu shows.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct View {
     pub busy: &'static str,
@@ -95,12 +83,11 @@ pub(crate) struct Lobby {
     pub code: String,
     pub hosting: bool,
     pub me: String,
-    pub partner: Option<String>,
+    pub others: Vec<String>,
     pub playing: bool,
 }
 
 fn new_code() -> String {
-    // The keys come from the system's random numbers.
     let mut number = RandomState::new().build_hasher().finish();
     let count = LETTERS.len() as u64;
     (0..CODE_LENGTH)
@@ -117,7 +104,6 @@ pub(crate) fn letter(typed: char) -> Option<char> {
     (typed.is_ascii() && LETTERS.contains(&(typed as u8))).then_some(typed)
 }
 
-// A code as someone might have typed or copied it.
 pub(crate) fn tidy_code(text: &str) -> String {
     text.chars().filter_map(letter).take(CODE_LENGTH).collect()
 }
@@ -159,7 +145,7 @@ impl State {
             host,
             me,
             code,
-            partner: None,
+            others: Vec::new(),
             game: 0,
             joined: 0,
         }));
@@ -174,7 +160,6 @@ impl State {
         }
     }
 
-    // The host has ended the game without going back to the menu.
     fn notice_end(&mut self) {
         if self.serving && self.stopped.is_some_and(|at| at.elapsed() > STOPPED) {
             self.serving = false;
@@ -206,7 +191,7 @@ impl State {
                 Some(Ok(count)) => match (count > 0).then(|| steam::found_lobby(0)).flatten() {
                     None => self.fail(NO_SUCH_ROOM),
                     Some(lobby) if steam::data(lobby, KEY_VERSION) != VERSION => {
-                        self.fail("Your partner has a different version of the co-op mod.");
+                        self.fail(OTHER_VERSION);
                     }
                     Some(lobby) if is_my_own(lobby) => self.fail(SAME_ACCOUNT),
                     Some(lobby) => match steam::join_lobby(lobby) {
@@ -220,8 +205,11 @@ impl State {
                 Some(Err(Refusal::Missing)) => self.fail(NO_SUCH_ROOM),
                 Some(Err(Refusal::SameAccount)) => self.fail(SAME_ACCOUNT),
                 Some(Err(Refusal::Failed)) => self.fail("That room is full or has just closed."),
-                // Leaving here would also take the other game out of the room.
                 Some(Ok(lobby)) if is_my_own(lobby) => self.fail(SAME_ACCOUNT),
+                Some(Ok(lobby)) if online::data(lobby, KEY_VERSION) != VERSION => {
+                    online::leave_lobby(lobby);
+                    self.fail(OTHER_VERSION);
+                }
                 Some(Ok(lobby)) => {
                     log("room: joined");
                     self.enter(lobby, code);
@@ -234,15 +222,21 @@ impl State {
                     self.fail("The host has closed the room.");
                     return Step::GoBack;
                 }
-                let partner = members.into_iter().find(|&id| id != room.me);
-                if room.partner.as_ref().map(|(id, _)| *id) != partner {
-                    log(if partner.is_some() {
-                        "room: your partner is here"
-                    } else {
-                        "room: your partner has left"
-                    });
+                let mut others = members;
+                others.retain(|&id| id != room.me);
+                others.sort_by_key(|&id| id != room.host);
+                if !room
+                    .others
+                    .iter()
+                    .map(|(id, _)| *id)
+                    .eq(others.iter().copied())
+                {
+                    log(&format!("room: {} of {PLAYERS} here", others.len() + 1));
                 }
-                room.partner = partner.map(|id| (id, online::name(id)));
+                room.others = others
+                    .into_iter()
+                    .map(|id| (id, online::name(id)))
+                    .collect();
                 let before = room.game;
                 room.game = online::data(room.lobby, KEY_GAME).parse().unwrap_or(0);
                 let next = match room.game {
@@ -298,7 +292,6 @@ pub(crate) fn join(code: &str) {
         if !online::available() {
             return state.fail(online::why_unavailable());
         }
-        // Epic goes straight to a room, Steam has to look for it first.
         let next = if online::epic() {
             epic::join_lobby(&code).map(|call| Phase::Joining(call, code))
         } else {
@@ -322,7 +315,6 @@ pub(crate) fn forget_problem() {
     with(|state| state.problem = "");
 }
 
-// The guest goes back into the game after leaving it.
 pub(crate) fn rejoin() {
     let playing = with(|state| matches!(&state.phase, Phase::Inside(room) if room.game != 0));
     if playing == Some(true) {
@@ -330,22 +322,19 @@ pub(crate) fn rejoin() {
     }
 }
 
-// A map is loading on this computer, for two players or for one.
-pub(crate) fn map_started(two: bool) {
+pub(crate) fn map_started(coop: bool) {
     with(|state| {
         state.stopped = None;
-        if !two {
+        if !coop {
             state.serving = false;
             state.announce();
         }
     });
 }
 
-// Only now can the guest come. A host who is still loading lets them wait at the
-// door, and then takes the second knock for a new player.
-pub(crate) fn host_is_in(two: bool) {
+pub(crate) fn host_is_in(coop: bool) {
     with(|state| {
-        if two && !state.serving {
+        if coop && !state.serving {
             state.games += 1;
             state.serving = true;
             state.announce();
@@ -353,21 +342,26 @@ pub(crate) fn host_is_in(two: bool) {
     });
 }
 
-// Someone in this player's room who is not in the game yet, but about to be.
-pub(crate) fn guest_is_coming() -> bool {
-    hosting() && has_partner() && with(|state| !state.serving) == Some(true)
+pub(crate) fn guests_coming() -> usize {
+    if hosting() && with(|state| !state.serving) == Some(true) {
+        partners()
+    } else {
+        0
+    }
 }
 
-pub(crate) fn has_partner() -> bool {
-    with(|state| matches!(&state.phase, Phase::Inside(room) if room.partner.is_some()))
-        == Some(true)
+pub(crate) fn partners() -> usize {
+    with(|state| match &state.phase {
+        Phase::Inside(room) => room.others.len(),
+        _ => 0,
+    })
+    .unwrap_or(0)
 }
 
 pub(crate) fn map_ended() {
     with(|state| state.stopped = Some(Instant::now()));
 }
 
-// The host's account, while in someone else's room.
 pub(crate) fn host_to_join() -> Option<SteamId> {
     with(|state| match &state.phase {
         Phase::Inside(room) if room.host != room.me => Some(room.host),
@@ -376,7 +370,6 @@ pub(crate) fn host_to_join() -> Option<SteamId> {
     .flatten()
 }
 
-// Only the two people in the room may send each other packets.
 pub(crate) fn is_member(id: SteamId) -> bool {
     let lobby = with(|state| match &state.phase {
         Phase::Inside(room) => Some(room.lobby),
@@ -404,7 +397,7 @@ pub(crate) fn view() -> View {
                     code: room.code.clone(),
                     hosting: room.host == room.me,
                     me: online::name(room.me),
-                    partner: room.partner.as_ref().map(|(_, name)| name.clone()),
+                    others: room.others.iter().map(|(_, name)| name.clone()).collect(),
                     playing: room.game != 0,
                 });
             }
@@ -414,7 +407,6 @@ pub(crate) fn view() -> View {
     .unwrap_or_default()
 }
 
-// Whether the room was made on the account that is signed in here.
 fn is_my_own(lobby: SteamId) -> bool {
     online::me().is_some_and(|me| online::data(lobby, KEY_HOST) == me.to_string())
 }
@@ -427,7 +419,6 @@ fn entered(call: Call) -> Option<Result<SteamId, Refusal>> {
     }
 }
 
-// Called a few times a second on the main thread.
 pub(crate) fn tick() {
     online::tick();
     match with(State::step) {
@@ -435,7 +426,6 @@ pub(crate) fn tick() {
             log("room: the host has started, joining");
             retry::connect(HOST_ADDRESS);
         }
-        // Otherwise the engine would go on calling a host who is not there.
         Some(Step::GoBack) if retry::connected_to(HOST_ADDRESS) => {
             log("room: the game is over, back to the menu");
             player::queue(c"disconnect;map_background main_menu\n");

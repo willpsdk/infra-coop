@@ -1,10 +1,10 @@
 //! Arm and finger poses for what the partner is holding. The camera and torch
 //! grips were fitted to the hands of the Mark model, the phone pose comes from an
-//! NPC animation. All are local rotations for the INFRA Bip001 skeleton
+//! NPC animation, and the fingers close round the radio until they touch it. All are local rotations for the INFRA Bip001 skeleton
 //! and belong with the prop offsets in `patch/held.rs`.
 
-use super::{Ptr, Quat, field};
-use std::ffi::CStr;
+use super::{Memory, Quat};
+use crate::talk::stage::Radio as Place;
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -20,7 +20,7 @@ pub(super) enum Item {
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-struct Pose {
+pub(super) struct Pose {
     // Upper arm, forearm and hand.
     arm: [Quat; 3],
     // Little finger to thumb, in the order of the skeleton.
@@ -105,6 +105,85 @@ const PHONE: Pose = Pose {
     ],
 };
 
+// The radio in the right hand: before the chest, and at the mouth.
+#[rustfmt::skip]
+const RADIO: Pose = Pose {
+    arm: [[-0.1003, -0.3471, -0.3808, 0.8512], [0.4643, -0.4857, -0.5353, 0.5118], [0.5369, -0.0927, 0.3078, 0.7800]],
+    fingers: [
+        [-0.0068, 0.0995, 0.0720, 0.9924],
+        [0.0000, 0.0000, 0.2334, 0.9724],
+        [0.0000, 0.0000, 0.4462, 0.8949],
+        [0.0000, 0.0000, 0.4462, 0.8949],
+        [0.0611, 0.0538, 0.0019, 0.9967],
+        [0.0000, 0.0000, 0.5225, 0.8526],
+        [0.0000, 0.0000, 0.5075, 0.8616],
+        [0.0000, 0.0000, 0.5075, 0.8616],
+        [-0.0332, -0.0134, 0.0554, 0.9978],
+        [0.0000, 0.0000, 0.4772, 0.8788],
+        [0.0000, 0.0000, 0.4772, 0.8788],
+        [0.0000, 0.0000, 0.5736, 0.8192],
+        [-0.1126, -0.0704, 0.0243, 0.9908],
+        [0.0000, 0.0000, 0.3256, 0.9455],
+        [0.0000, 0.0000, 0.5000, 0.8660],
+        [0.0000, 0.0000, 0.4924, 0.8704],
+        [-0.5816, -0.5155, -0.4292, 0.4601],
+        [-0.0144, -0.3988, 0.4408, 0.8040],
+        [-0.0000, -0.0000, 0.1661, 0.9861],
+    ],
+};
+
+#[rustfmt::skip]
+const TALK: Pose = Pose {
+    arm: [[0.0605, -0.2686, -0.5952, 0.7549], [0.4035, -0.5770, -0.5819, 0.4069], [0.5943, 0.0486, 0.0705, 0.7997]],
+    fingers: [
+        [-0.0068, 0.0995, 0.0720, 0.9924],
+        [0.0000, 0.0000, 0.2334, 0.9724],
+        [0.0000, 0.0000, 0.4462, 0.8949],
+        [0.0000, 0.0000, 0.4462, 0.8949],
+        [0.0611, 0.0538, 0.0019, 0.9967],
+        [0.0000, 0.0000, 0.5225, 0.8526],
+        [0.0000, 0.0000, 0.5075, 0.8616],
+        [0.0000, 0.0000, 0.5075, 0.8616],
+        [-0.0332, -0.0134, 0.0554, 0.9978],
+        [0.0000, 0.0000, 0.4772, 0.8788],
+        [0.0000, 0.0000, 0.4772, 0.8788],
+        [0.0000, 0.0000, 0.5736, 0.8192],
+        [-0.1126, -0.0704, 0.0243, 0.9908],
+        [0.0000, 0.0000, 0.3256, 0.9455],
+        [0.0000, 0.0000, 0.5000, 0.8660],
+        [0.0000, 0.0000, 0.4924, 0.8704],
+        [-0.5816, -0.5155, -0.4292, 0.4601],
+        [-0.0144, -0.3988, 0.4408, 0.8040],
+        [-0.0000, -0.0000, 0.1661, 0.9861],
+    ],
+};
+
+impl Pose {
+    // For the other hand.
+    fn mirrored(&self) -> Pose {
+        let turn = |[x, y, z, w]: Quat| [-x, -y, z, w];
+        Pose {
+            arm: self.arm.map(turn),
+            fingers: self.fingers.map(turn),
+        }
+    }
+}
+
+pub(super) const MAN: [Quat; 2] = [[0.0, 0.0, 0.0, 1.0]; 2];
+pub(super) const WOMAN: [Quat; 2] = [
+    [0.0852, 0.0585, 0.1984, 0.9747],
+    [-0.0889, -0.0087, 0.1239, 0.9883],
+];
+
+fn times([ax, ay, az, aw]: Quat, [bx, by, bz, bw]: Quat) -> Quat {
+    [
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+        aw * bw - ax * bx - ay * by - az * bz,
+    ]
+}
+
 struct Side {
     joints: usize,
     fingers: usize,
@@ -119,13 +198,15 @@ const RIGHT: Side = Side {
     fingers: 40,
 };
 
-fn targets(torch: bool, item: Item) -> [Option<Pose>; 2] {
+pub(super) fn targets(torch: bool, item: Item, (place, talks): (Place, bool)) -> [Option<Pose>; 2] {
+    let radio = if talks { TALK } else { RADIO };
     let right = match item {
         Item::Camera => Some(CAMERA),
         Item::Phone => Some(PHONE),
-        Item::Nothing => None,
+        Item::Nothing => (place == Place::Right).then_some(radio),
     };
-    [torch.then_some(TORCH), right]
+    let left = (place == Place::Left).then(|| radio.mirrored());
+    [torch.then_some(TORCH).or(left), right]
 }
 
 fn nlerp(from: Quat, to: Quat, t: f32) -> Quat {
@@ -175,84 +256,56 @@ impl Arm {
 }
 
 struct Arms {
-    player: usize,
     arms: [Arm; 2],
     updated: Instant,
 }
 
-static ARMS: Mutex<Option<Arms>> = Mutex::new(None);
-
-unsafe fn named(bones: Ptr, index: usize, name: &CStr) -> bool {
-    let bone = unsafe { bones.byte_add(index * 216) };
-    let label = unsafe { bone.byte_add(field::<u32>(bone, 0) as usize) };
-    unsafe { CStr::from_ptr(label.cast()) == name }
-}
-
-// Whether the model has the finger bones the grips were made for.
-unsafe fn has_fingers(hdr: Ptr) -> bool {
-    let model = unsafe { field::<Ptr>(hdr, 0) };
-    if unsafe { field::<i32>(model, 0x9C) } < (RIGHT.fingers + FINGERS) as i32 {
-        return false;
-    }
-    let bones = unsafe { model.byte_add(field::<u32>(model, 0xA0) as usize) };
-    unsafe {
-        named(bones, LEFT.fingers, c"Bip001 L Finger4")
-            && named(bones, RIGHT.fingers, c"Bip001 R Finger4")
-            && named(bones, RIGHT.fingers + FINGERS - 1, c"Bip001 R Finger02")
-    }
-}
+static ARMS: Mutex<Memory<Arms>> = Mutex::new(Memory::new());
 
 // Closes the fingers round whatever the hand holds.
-unsafe fn grip(hdr: Ptr, mask: u32, rot: *mut Quat, first: usize, pose: &[Quat; FINGERS], t: f32) {
-    let model = unsafe { field::<Ptr>(hdr, 0) };
-    let bones = unsafe { model.byte_add(field::<u32>(model, 0xA0) as usize) };
-    for (index, wanted) in (first..).zip(pose) {
+fn grip(wanted: impl Fn(usize) -> bool, joints: &mut [Quat], first: usize, pose: &Pose, t: f32) {
+    for (index, finger) in (first..).zip(pose.fingers) {
         // The other fingers have not been set up in this pass.
-        if unsafe { field::<u32>(bones, index * 216 + 160) } & mask != 0 {
-            let joint = unsafe { &mut *rot.add(index) };
-            *joint = nlerp(*joint, *wanted, t);
+        if wanted(index) {
+            joints[index] = nlerp(joints[index], finger, t);
         }
     }
 }
 
 // The caller has checked that the model has the rig these poses are for.
-pub(super) unsafe fn apply(
+pub(super) fn apply(
     player: usize,
-    torch: bool,
-    item: Item,
-    hdr: Ptr,
-    mask: u32,
-    rot: *mut Quat,
+    holds: [Option<Pose>; 2],
+    shoulders: [Quat; 2],
+    wanted: impl Fn(usize) -> bool,
+    joints: &mut [Quat],
 ) {
     let now = Instant::now();
-    let Ok(mut slot) = ARMS.lock() else { return };
-    let (mut arms, seconds) = match slot.as_ref() {
-        Some(last) if last.player == player => (
+    let Ok(mut known) = ARMS.lock() else { return };
+    let (mut arms, seconds) = match known.take(player) {
+        Some(last) => (
             last.arms,
             now.duration_since(last.updated).as_secs_f32().min(0.1),
         ),
-        _ => ([Arm::DOWN; 2], 0.0),
+        None => ([Arm::DOWN; 2], 0.0),
     };
-    let fingers = unsafe { has_fingers(hdr) };
-    for ((arm, target), side) in arms.iter_mut().zip(targets(torch, item)).zip([LEFT, RIGHT]) {
+    for (((arm, target), side), shoulder) in
+        arms.iter_mut().zip(holds).zip([LEFT, RIGHT]).zip(shoulders)
+    {
         arm.advance(target, seconds);
         if arm.raised == 0.0 {
             continue;
         }
         let amount = super::stance::smooth(arm.raised);
-        for (i, wanted) in arm.pose.arm.into_iter().enumerate() {
-            let joint = unsafe { &mut *rot.add(side.joints + i) };
-            *joint = nlerp(*joint, wanted, amount);
+        let [upper, lower, hand] = arm.pose.arm;
+        let raised = [times(shoulder, upper), lower, hand];
+        for (joint, to) in joints[side.joints..].iter_mut().zip(raised) {
+            *joint = nlerp(*joint, to, amount);
         }
-        if fingers {
-            unsafe { grip(hdr, mask, rot, side.fingers, &arm.pose.fingers, amount) };
-        }
+        grip(&wanted, joints, side.fingers, &arm.pose, amount);
     }
-    *slot = Some(Arms {
-        player,
-        arms,
-        updated: now,
-    });
+    let updated = now;
+    known.keep(player, Arms { arms, updated });
 }
 
 #[cfg(test)]
@@ -261,10 +314,29 @@ mod tests {
 
     #[test]
     fn each_item_takes_the_right_hands() {
-        assert_eq!(targets(false, Item::Nothing), [None, None]);
-        assert_eq!(targets(true, Item::Nothing), [Some(TORCH), None]);
-        assert_eq!(targets(false, Item::Camera), [None, Some(CAMERA)]);
-        assert_eq!(targets(true, Item::Phone), [Some(TORCH), Some(PHONE)]);
+        let away = (Place::Pocket, false);
+        assert_eq!(targets(false, Item::Nothing, away), [None, None]);
+        assert_eq!(targets(true, Item::Nothing, away), [Some(TORCH), None]);
+        assert_eq!(targets(false, Item::Camera, away), [None, Some(CAMERA)]);
+        assert_eq!(targets(true, Item::Phone, away), [Some(TORCH), Some(PHONE)]);
+        let right = |talks| targets(true, Item::Nothing, (Place::Right, talks));
+        assert_eq!(right(false), [Some(TORCH), Some(RADIO)]);
+        assert_eq!(right(true), [Some(TORCH), Some(TALK)]);
+        let left = targets(false, Item::Camera, (Place::Left, false));
+        assert_eq!(left, [Some(RADIO.mirrored()), Some(CAMERA)]);
+    }
+
+    #[test]
+    fn a_mans_shoulders_leave_the_pose_alone() {
+        assert_eq!(times(MAN[0], TORCH.arm[0]), TORCH.arm[0]);
+        for shoulder in WOMAN {
+            let turned = times(shoulder, CAMERA.arm[0]);
+            let length: f32 = turned.iter().map(|x| x * x).sum();
+            assert!((length - 1.0).abs() < 0.001);
+        }
+        let quarter = [0.0, 0.0, 0.5f32.sqrt(), 0.5f32.sqrt()];
+        let half = times(quarter, quarter);
+        assert!((half[2] - 1.0).abs() < 0.001 && half[3].abs() < 0.001);
     }
 
     #[test]

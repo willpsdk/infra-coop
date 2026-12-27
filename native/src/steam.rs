@@ -1,13 +1,9 @@
-//! The parts of Steamworks that co-op needs, through the interfaces the engine
-//! has already opened. Nothing here is loaded or initialised by the plugin.
-
 use crate::console::log;
 use crate::online::{Call, SteamId};
 use crate::{Ptr, Text, command::method, patch::engine_base};
 use std::ffi::{CStr, CString};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-// Steam3Client(), engine.dll 6905. Returns the engine's CSteamAPIContext.
 const CONTEXT: usize = 0x0009_6640;
 const USER: usize = 0x00;
 const FRIENDS: usize = 0x04;
@@ -15,12 +11,10 @@ const UTILS: usize = 0x08;
 const MATCHMAKING: usize = 0x0C;
 const NETWORKING: usize = 0x1C;
 
-// Search results include the room, the friends list does not show it.
 const LOBBY_INVISIBLE: i32 = 3;
 const DISTANCE_WORLDWIDE: i32 = 3;
 const RESULT_OK: i32 = 1;
 
-// The engine's own ISteamNetworking while something else stands in for it.
 static STOCK: AtomicUsize = AtomicUsize::new(0);
 
 #[repr(C)]
@@ -57,7 +51,6 @@ fn interface(offset: usize) -> Option<Ptr> {
     (!object.is_null()).then_some(object)
 }
 
-// Makes the engine's Steam sockets use another object, or Steam's again.
 pub(crate) fn replace_networking(object: Option<Ptr>) {
     let Some(slot) = slot(NETWORKING) else { return };
     match object {
@@ -79,7 +72,6 @@ macro_rules! call {
     };
 }
 
-// Steam ids come back through a hidden pointer, as for any C++ class.
 macro_rules! id {
     ($offset:expr, $index:expr, ($($type:ty),*), $($arg:expr),*) => {{
         let mut id: SteamId = 0;
@@ -101,8 +93,6 @@ pub(crate) fn available() -> bool {
     interface(MATCHMAKING).is_some() && interface(UTILS).is_some() && me().is_some() && online()
 }
 
-// Whether Steam is connected. In its offline mode it still knows who is signed in,
-// but every room it is asked for fails.
 fn online() -> bool {
     call!(USER, 1, () -> bool,) == Some(true)
 }
@@ -113,6 +103,23 @@ pub(crate) fn me() -> Option<SteamId> {
 
 pub(crate) fn name(who: SteamId) -> String {
     text(call!(FRIENDS, 7, (SteamId) -> Text, who))
+}
+
+pub(crate) fn picture(who: SteamId) -> Option<(usize, usize, Vec<u8>)> {
+    if call!(FRIENDS, 30, (SteamId, bool) -> bool, who, false)? {
+        return None;
+    }
+    [29, 28].into_iter().find_map(|size| {
+        let image = call!(FRIENDS, size, (SteamId) -> i32, who).filter(|&image| image > 0)?;
+        let (mut wide, mut high) = (0u32, 0u32);
+        call!(UTILS, 5, (i32, *mut u32, *mut u32) -> bool, image, &raw mut wide, &raw mut high)
+            .filter(|&known| known && (1..=512).contains(&wide) && (1..=512).contains(&high))?;
+        let mut pixels = vec![0u8; 4 * wide as usize * high as usize];
+        let length = pixels.len() as i32;
+        call!(UTILS, 6, (i32, *mut u8, i32) -> bool, image, pixels.as_mut_ptr(), length)
+            .filter(|&known| known)?;
+        Some((wide as usize, high as usize, pixels))
+    })
 }
 
 fn pending(call: Option<u64>) -> Option<Call> {
@@ -167,7 +174,50 @@ pub(crate) fn accept_packets(from: SteamId) {
     call!(NETWORKING, 3, (SteamId) -> bool, from);
 }
 
-// None while Steam is still working on it.
+const VOICE_RATE: u32 = 48_000;
+
+pub(crate) enum Voice {
+    Packed(Vec<u8>),
+    Nothing,
+    Refused,
+}
+
+pub(crate) fn record_voice(on: bool) {
+    let index = if on { 7 } else { 8 };
+    call!(USER, index, () -> (),);
+}
+
+pub(crate) fn voice() -> Voice {
+    let mut data = vec![0u8; 16384];
+    let (mut size, mut none) = (0u32, 0u32);
+    let code = call!(
+        USER, 10, (bool, *mut u8, u32, *mut u32, bool, *mut u8, u32, *mut u32, u32) -> i32,
+        true, data.as_mut_ptr(), data.len() as u32, &raw mut size,
+        false, std::ptr::null_mut(), 0, &raw mut none, VOICE_RATE
+    );
+    match code {
+        Some(0) if size > 0 => {
+            data.truncate(size as usize);
+            Voice::Packed(data)
+        }
+        Some(0 | 3 | 4) => Voice::Nothing,
+        _ => Voice::Refused,
+    }
+}
+
+pub(crate) fn unpack_voice(data: &[u8]) -> Option<Vec<f32>> {
+    let mut samples = vec![0i16; VOICE_RATE as usize];
+    let mut size = 0u32;
+    let code = call!(
+        USER, 11, (*const u8, u32, *mut i16, u32, *mut u32, u32) -> i32,
+        data.as_ptr(), data.len() as u32, samples.as_mut_ptr(), 2 * VOICE_RATE,
+        &raw mut size, VOICE_RATE
+    );
+    let count = (size as usize / 2).min(samples.len());
+    let samples = samples[..count].iter();
+    (code == Some(0)).then(|| samples.map(|&x| f32::from(x) / 32_768.0).collect())
+}
+
 fn answer<T: Default>(call: Call, kind: i32) -> Option<Result<T, ()>> {
     let mut failed = false;
     let done = call!(UTILS, 11, (u64, *mut bool) -> bool, call.0, &raw mut failed);
@@ -201,7 +251,6 @@ pub(crate) fn created(call: Call) -> Option<Result<SteamId, ()>> {
     }))
 }
 
-// How many lobbies the search found.
 pub(crate) fn found(call: Call) -> Option<Result<i32, ()>> {
     let answer = answer::<u32>(call, FOUND)?;
     Some(answer.map(|count| count as i32))

@@ -1,8 +1,9 @@
 //! Keeps co-op saves in a folder of their own. The game then manages them like
 //! any others: autosaves, quick saves, slots, thumbnails and the load screen.
 
+use super::restore::retry;
 use super::{Edit, engine_base};
-use crate::{CStr, Ptr, Text, checkpoint, console::log, room};
+use crate::{CStr, Ptr, Text, checkpoint, console::log, room, session};
 use std::ffi::CString;
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -14,8 +15,12 @@ const FOLDER: &str = "coop/";
 
 static FOLDER_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static SAVE_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+static EXISTS_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+static SAME_MAP_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 
 type Folder = unsafe extern "thiscall" fn(Ptr) -> Text;
+type Exists = unsafe extern "thiscall" fn(Ptr, Text) -> bool;
+type Compare = unsafe extern "C" fn(Text, Text) -> i32;
 type Save = unsafe extern "thiscall" fn(Ptr, Text, Text, u32, u32, Text, Text) -> i32;
 
 pub(super) const EDITS: &[Edit] = &[
@@ -33,14 +38,44 @@ pub(super) const EDITS: &[Edit] = &[
         || save as *const () as usize,
         &SAVE_ORIGINAL,
     ),
+    Edit::hook(
+        0x0036_4888,
+        0x0018_D1B0,
+        || save_exists as *const () as usize,
+        &EXISTS_ORIGINAL,
+    ),
+    Edit::call(
+        0x0018_E5C6,
+        0x0025_C120,
+        || same_map as *const () as usize,
+        &SAME_MAP_ORIGINAL,
+    ),
 ];
 
 // Whether saves belong to co-op at this moment: in a game for two, or in the
 // menu of someone who hosts a room.
 pub(crate) fn coop() -> bool {
     checkpoint::loading()
-        || room::hosting()
         || engine_base().is_some_and(|base| unsafe { *((base + SLOTS) as *const i32) } > 1)
+        || room::hosting() && !session::story_active()
+}
+
+unsafe extern "thiscall" fn save_exists(this: Ptr, name: Text) -> bool {
+    if retry::is_guest() && !session::has_map() {
+        log("saves: only the host can load a save in co-op");
+        return false;
+    }
+    let original: Exists = unsafe { std::mem::transmute(EXISTS_ORIGINAL.load(Ordering::Acquire)) };
+    unsafe { original(this, name) }
+}
+
+unsafe extern "C" fn same_map(saved: Text, current: Text) -> i32 {
+    if coop() {
+        return 1;
+    }
+    let original: Compare =
+        unsafe { std::mem::transmute(SAME_MAP_ORIGINAL.load(Ordering::Acquire)) };
+    unsafe { original(saved, current) }
 }
 
 // The two forms of the co-op folder: for the engine, and on the disk.
@@ -115,7 +150,7 @@ unsafe extern "thiscall" fn save(
     let original: Save = unsafe { std::mem::transmute(SAVE_ORIGINAL.load(Ordering::Acquire)) };
     let saved = unsafe { original(this, name, comment, a, b, map, title) };
     if saved != 0 && !name.is_null() && coop() {
-        checkpoint::remember(unsafe { CStr::from_ptr(name) });
+        checkpoint::saved(unsafe { CStr::from_ptr(name) });
     }
     saved
 }

@@ -1,9 +1,9 @@
 //! Lets scripted scenes find someone to speak in co-op. The game resolves the
-//! actor "Player" only when a single client can join, so with two every line of
+//! actor "Player" only when a single client can join, so in co-op every line of
 //! Mark's that a map scripts is dropped ("unable to find actor named player").
 
 use super::Edit;
-use super::player::{self, GUEST, HOST};
+use super::player::{self, HOST};
 use crate::{Ptr, Text};
 use std::ffi::CStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -49,9 +49,8 @@ fn means_player(name: &[u8]) -> bool {
 // A line has one speaker: whoever set it off, and otherwise the host.
 unsafe fn speaker(scene: Ptr) -> Option<Ptr> {
     let activator = unsafe { *scene.byte_add(ACTIVATOR).cast::<u32>() };
-    [HOST, GUEST]
-        .into_iter()
-        .filter_map(|slot| unsafe { player::connected(slot) })
+    unsafe { player::everyone() }
+        .map(|(_, player)| player)
         .find(|&p| unsafe { player::handle(p) } == activator)
         .or_else(|| unsafe { player::connected(HOST) })
 }

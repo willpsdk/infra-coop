@@ -1,8 +1,9 @@
-//! Shows the partner on a ride. Their body stands in the still copy of the cabin,
+//! Shows the other players on a ride. Their body stands in the still copy of the cabin,
 //! so it is drawn where their own `point_viewproxy` looks out of the moving one.
 //! The server marks that view with its player as the owner (see `ride`).
 
-use super::{Edit, client_base, entities, player};
+use super::player::{self, PLAYERS};
+use super::{Edit, client_base, entities};
 use crate::{Ptr, command::method};
 use std::cell::UnsafeCell;
 use std::sync::Mutex;
@@ -42,7 +43,7 @@ struct Seat {
     turn: f32,
 }
 
-static SEAT: Mutex<Option<Seat>> = Mutex::new(None);
+static SEATS: Mutex<Vec<Seat>> = Mutex::new(Vec::new());
 static ORIGINALS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 
 pub(super) const EDITS: &[Edit] = &[
@@ -86,11 +87,14 @@ impl Seat {
 }
 
 fn seat(player: Ptr) -> Option<Seat> {
-    let seat = SEAT.lock().ok().and_then(|seat| *seat);
-    seat.filter(|seat| seat.player == player as usize)
+    let seats = SEATS.lock().ok()?;
+    seats
+        .iter()
+        .find(|seat| seat.player == player as usize)
+        .copied()
 }
 
-// What the partner looks out of, and in which direction.
+// What another player looks out of, and in which direction.
 pub(super) fn view(player: Ptr) -> Option<(Vec3, Vec3)> {
     seat(player).map(|seat| (seat.eyes, seat.angles))
 }
@@ -108,7 +112,7 @@ unsafe fn view_of(base: usize, player: Ptr) -> Option<Ptr> {
     })
 }
 
-// Once a frame for the partner, after everything has moved.
+// Once a frame for each of the others, after everything has moved.
 pub(super) unsafe fn frame(player: Ptr) {
     let Some(base) = client_base() else { return };
     let before = seat(player);
@@ -127,8 +131,11 @@ pub(super) unsafe fn frame(player: Ptr) {
             turn: before.map_or(wanted, |before| follow(before.turn, wanted)),
         }
     });
-    if let Ok(mut seat) = SEAT.lock() {
-        *seat = now;
+    if let Ok(mut seats) = SEATS.lock() {
+        // The oldest belong to players who left while they were on one.
+        seats.retain(|seat| seat.player != player as usize);
+        seats.truncate(PLAYERS);
+        seats.splice(0..0, now);
     }
     if before.is_some() || now.is_some() {
         unsafe { moved(base, player) };

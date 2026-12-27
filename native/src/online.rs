@@ -1,17 +1,13 @@
-//! Where rooms live and how the two games reach each other: Steam, or Epic
-//! Online Services after `mp_net_epic`.
-
 use crate::console::log;
+use crate::patch::player::PLAYERS;
 use crate::{CStr, Ptr, epic, room, steam};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(crate) type SteamId = u64;
 
-// An answer that the service is still working on.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Call(pub(crate) u64);
 
-// Why someone could not enter a room.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Refusal {
     Missing,
@@ -35,7 +31,7 @@ pub(crate) fn available() -> bool {
 
 pub(crate) fn why_unavailable() -> &'static str {
     match (epic(), epic::signing_in()) {
-        (false, _) => "Steam is offline. Go online in Steam, or both use mp_net_epic.",
+        (false, _) => "Steam is offline. Go online in Steam, or all use mp_net_epic.",
         (true, true) => "Still signing in to Epic. Please try again in a moment.",
         (true, false) => "Epic could not sign you in. The console says why.",
     }
@@ -71,9 +67,9 @@ pub(crate) fn name(who: SteamId) -> String {
 
 pub(crate) fn create_lobby(code: &str) -> Option<Call> {
     if epic() {
-        epic::create_lobby(2, code)
+        epic::create_lobby(PLAYERS as u32, code)
     } else {
-        steam::create_lobby(2)
+        steam::create_lobby(PLAYERS as i32)
     }
 }
 
@@ -125,7 +121,6 @@ pub(crate) fn set_data(lobby: SteamId, key: &CStr, value: &str) {
     }
 }
 
-// Before every look at the room. Never while the room is locked.
 pub(crate) fn tick() {
     epic::tick();
 }
@@ -141,11 +136,10 @@ fn choose(epic: bool) {
     if epic && let Err(why) = epic::start() {
         return log(&format!("network: still on Steam, {why}"));
     }
-    // The room is on the service that is being left.
     room::leave();
     if epic {
         steam::replace_networking(Some(epic::networking()));
-        log("network: Epic, signing in. Your partner needs mp_net_epic too.");
+        log("network: Epic, signing in. Everyone needs mp_net_epic.");
     } else {
         steam::replace_networking(None);
         log("network: Steam");
@@ -153,7 +147,6 @@ fn choose(epic: bool) {
     EPIC.store(epic, Ordering::Release);
 }
 
-// The plugin is going away, and what the engine was given with it.
 pub(crate) fn stop() {
     if EPIC.swap(false, Ordering::AcqRel) {
         steam::replace_networking(None);

@@ -1,4 +1,11 @@
-use crate::{Ptr, Text, command::method, console::log, patch, patch::saves, session::SESSION};
+use crate::{
+    Ptr, Text,
+    command::method,
+    console::log,
+    patch,
+    patch::saves,
+    session::{SESSION, is_coop},
+};
 use std::ffi::{CStr, CString};
 use std::ptr;
 use std::sync::Mutex;
@@ -12,6 +19,9 @@ static READY: AtomicBool = AtomicBool::new(false);
 // The next map continues this playthrough.
 static KEEP: AtomicBool = AtomicBool::new(false);
 static LOADING: AtomicBool = AtomicBool::new(false);
+static AGED: AtomicBool = AtomicBool::new(false);
+const NEWEST: &CStr = c"autosave";
+const OLDER: &CStr = c"autosave01";
 // What this playthrough last saved or loaded.
 static LAST: Mutex<Option<CString>> = Mutex::new(None);
 
@@ -56,7 +66,35 @@ pub(crate) fn remember(path: &CStr) {
     }
 }
 
-// The engine starts loading a save. Co-op saves open a game for two.
+fn ages(new: Option<&CStr>, last: Option<&CStr>, same_playthrough: bool, before: bool) -> bool {
+    if new == Some(NEWEST) {
+        same_playthrough && last == Some(NEWEST)
+    } else {
+        before
+    }
+}
+
+pub(crate) fn saved(path: &CStr) {
+    let new = save_name(path);
+    if let Ok(last) = LAST.lock() {
+        let before = AGED.load(Ordering::Acquire);
+        let aged = ages(new.as_deref(), last.as_deref(), ready(), before);
+        AGED.store(aged, Ordering::Release);
+    }
+    remember(path);
+}
+
+pub(crate) fn go_back() -> bool {
+    let known = AGED.swap(false, Ordering::AcqRel);
+    if !known || !OLDER.to_str().is_ok_and(saves::exists) {
+        return false;
+    }
+    LAST.lock()
+        .map(|mut last| *last = Some(OLDER.into()))
+        .is_ok()
+}
+
+// The engine starts loading a save. Co-op saves open a game for several.
 pub(crate) fn starts_loading(path: &CStr) -> bool {
     let coop = saves::coop();
     LOADING.store(coop, Ordering::Release);
@@ -70,12 +108,12 @@ pub(crate) fn failed_loading() {
     LOADING.store(false, Ordering::Release);
 }
 
-// Lets the game's own save and load commands through while two are playing.
-pub(crate) fn allow(two: bool) {
+// Lets the game's own save and load commands through in a co-op game.
+pub(crate) fn allow(coop: bool) {
     if let Some(base) = patch::engine_base() {
         let var = (base + OVERRIDE) as Ptr;
         let set: SetInt = unsafe { std::mem::transmute(method(var, 16)) };
-        unsafe { set(var, i32::from(two)) };
+        unsafe { set(var, i32::from(coop)) };
     }
 }
 
@@ -150,7 +188,7 @@ fn host_active(loading: bool) -> bool {
         session.as_ref().is_some_and(|s| match s.map.as_str() {
             "main_menu" => loading,
             "" => false,
-            _ => s.capacity == 2,
+            _ => is_coop(s.capacity),
         })
     })
 }
@@ -205,5 +243,15 @@ mod tests {
             assert_eq!(save_name(path).as_deref(), Some(c"slot_2"));
         }
         assert_eq!(save_name(c"SAVE/"), None);
+    }
+
+    #[test]
+    fn only_a_checkpoint_of_this_playthrough_is_gone_back_to() {
+        let (new, quick) = (Some(NEWEST), Some(c"quick"));
+        assert!(ages(new, new, true, false));
+        assert!(!ages(new, new, false, true));
+        assert!(!ages(new, quick, true, true));
+        assert!(!ages(new, Some(OLDER), true, false));
+        assert!(ages(quick, new, true, true));
     }
 }

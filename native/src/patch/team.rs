@@ -1,7 +1,9 @@
-use super::{Edit, cameras};
-use crate::patch::player::{self, GUEST, HOST, Vector};
+use super::lost::{self, Lost};
+use super::{Edit, cameras, spawns};
+use crate::patch::player::{self, HOST, PLAYERS, Vector};
 use crate::{Ptr, Text, checkpoint, command::method, console::log, session};
 use std::collections::VecDeque;
+use std::ffi::CString;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -14,7 +16,12 @@ const FIND_LANDMARK: usize = 0x0022_D5E0;
 const CHANGE_NOW: usize = 0x0023_8FE0;
 // CBaseEntity::m_hGroundEntity
 const GROUND: usize = 0x158;
+const ABS_VELOCITY: usize = 0x16C;
+const VELOCITY: usize = 0x1E4;
+const FALLING: usize = 0x918;
 const AMMO: usize = 0x750;
+const SET_LOCAL_ANGLES: usize = 0x000B_E420;
+const SNAP_EYE_ANGLES: usize = 0x001A_E890;
 const AMMO_TYPES: usize = 32;
 // Whole D and AA batteries, derived from the ammo counts.
 const BATTERIES: usize = 0x1850;
@@ -29,7 +36,7 @@ const ON_GROUND: i32 = 1;
 const DUCKING: i32 = 2;
 const PLAYER_HEIGHT: f32 = 73.0;
 // A team that dies again this soon after reloading is stuck with a bad save.
-const DOOMED: Duration = Duration::from_secs(30);
+const DOOMED: Duration = Duration::from_secs(10);
 const DOOMED_LIMIT: u32 = 2;
 
 // A player's hull is 32 units wide. Lifts have no room to spare.
@@ -146,37 +153,38 @@ pub(super) const ENGINE_EDITS: &[Edit] = &[
 
 struct Team {
     // Places where each player recently stood upright, newest last.
-    trails: [VecDeque<Vector>; 2],
+    trails: [VecDeque<Vector>; PLAYERS],
     sampled: Option<Instant>,
     save: bool,
     saved: Option<Instant>,
-    // First moment the host, and both players, were in the map.
+    // First moment the host, and someone else as well, were in the map.
     host_in: Option<Instant>,
     both_in: Option<Instant>,
     started: bool,
     wiped: Option<Instant>,
     // Set while a wipe is being left alone instead of reloaded.
     stuck: bool,
+    restored: bool,
 }
 
-// The last reload after a wipe, and how many in a row followed quickly. Lives
-// outside `Team`, which every level start resets.
-static RELOADS: Mutex<Option<(Instant, u32)>> = Mutex::new(None);
+// How many wipes in a row came right after a reload. Lives outside `Team`, which
+// every level start resets.
+static DOOMS: AtomicU32 = AtomicU32::new(0);
 
-fn may_reload(last: &mut Option<(Instant, u32)>, now: Instant) -> bool {
-    let quick = match *last {
-        Some((when, quick)) if now.duration_since(when) < DOOMED => quick + 1,
-        _ => 0,
-    };
-    if quick >= DOOMED_LIMIT {
+fn is_doomed(dooms: &AtomicU32, played: Option<Duration>) -> bool {
+    if played.is_none_or(|played| played >= DOOMED) {
+        dooms.store(0, Ordering::Release);
         return false;
     }
-    *last = Some((now, quick));
-    true
+    let doomed = dooms.fetch_add(1, Ordering::AcqRel) + 1 >= DOOMED_LIMIT;
+    if doomed {
+        dooms.store(0, Ordering::Release);
+    }
+    doomed
 }
 
 static TEAM: Mutex<Team> = Mutex::new(Team {
-    trails: [VecDeque::new(), VecDeque::new()],
+    trails: [const { VecDeque::new() }; PLAYERS],
     sampled: None,
     save: false,
     saved: None,
@@ -185,6 +193,7 @@ static TEAM: Mutex<Team> = Mutex::new(Team {
     started: false,
     wiped: None,
     stuck: false,
+    restored: false,
 });
 
 // A new map is starting. A restored one already is the checkpoint.
@@ -192,7 +201,7 @@ pub(crate) fn begin(restored: bool) {
     player::forget_hold();
     if let Ok(mut team) = TEAM.lock() {
         *team = Team {
-            trails: [VecDeque::new(), VecDeque::new()],
+            trails: [const { VecDeque::new() }; PLAYERS],
             sampled: None,
             save: false,
             saved: None,
@@ -201,6 +210,7 @@ pub(crate) fn begin(restored: bool) {
             started: restored,
             wiped: None,
             stuck: false,
+            restored,
         };
     }
 }
@@ -268,7 +278,7 @@ fn side(yaw: f32, x: f32, y: f32) -> u8 {
     }
 }
 
-// After a cutscene, which leaves both players in one place. Where they came from
+// After a cutscene, which leaves all players in one place. Where they came from
 // may be behind a door by now, so only the space around the other counts, and
 // that behind them last.
 pub(super) unsafe fn stand_beside(entity: Ptr, anchor: Ptr) {
@@ -277,8 +287,12 @@ pub(super) unsafe fn stand_beside(entity: Ptr, anchor: Ptr) {
     let to = unsafe { player::origin(anchor) };
     let mut free = unsafe { around(entity, &to, &[45.0, APART]) };
     let yaw = unsafe { player::angles(anchor) }[1];
-    free.sort_by_key(|spot| side(yaw, spot[0] - to[0], spot[1] - to[1]));
-    let spot = free.first().copied().unwrap_or(to);
+    let side = |spot: &Vector| side(yaw, spot[0] - to[0], spot[1] - to[1]);
+    free.sort_by_key(side);
+    // Several guests spread out over what is not behind it.
+    let good = free.iter().filter(|spot| side(spot) < 2).count().max(1);
+    let guest = unsafe { player::slot_of_entity(entity) }.saturating_sub(HOST + 1);
+    let spot = free.get(guest % good).copied().unwrap_or(to);
     unsafe { set(entity, &spot) };
 }
 
@@ -326,14 +340,39 @@ unsafe fn place(entity: Ptr, anchor: Ptr, accept: impl Fn() -> bool) -> bool {
     found
 }
 
-unsafe fn partner(entity: Ptr) -> Option<Ptr> {
-    let other = match unsafe { player::slot_of_entity(entity) } {
-        HOST => GUEST,
-        GUEST => HOST,
-        _ => return None,
+pub(super) unsafe fn join(entity: Ptr, anchor: Ptr) -> bool {
+    let Some(base) = player::server() else {
+        return false;
     };
-    let other = unsafe { player::connected(other) }?;
-    unsafe { player::alive(other) }.then_some(other)
+    let mut spots = unsafe { spots(entity, anchor) };
+    if !unsafe { has_room(entity, anchor) } {
+        spots.pop();
+    }
+    let Some(spot) = spots.first() else {
+        return false;
+    };
+    let set: player::SetVector = unsafe { std::mem::transmute(base + player::SET_LOCAL_ORIGIN) };
+    unsafe {
+        entity
+            .byte_add(ABS_VELOCITY)
+            .cast::<Vector>()
+            .write([0.0; 3]);
+        entity.byte_add(VELOCITY).cast::<Vector>().write([0.0; 3]);
+        entity.byte_add(FALLING).cast::<f32>().write(0.0);
+        set(entity, spot);
+    }
+    true
+}
+
+// Someone alive to appear beside, the host if possible.
+unsafe fn partner(entity: Ptr) -> Option<Ptr> {
+    let slot = unsafe { player::slot_of_entity(entity) };
+    if slot == 0 {
+        return None;
+    }
+    unsafe { player::others(slot) }
+        .map(|(_, other)| other)
+        .find(|&other| unsafe { player::alive(other) })
 }
 
 // A player without an entity in the save has joined.
@@ -349,6 +388,11 @@ unsafe extern "thiscall" fn spawn_spot(rules: Ptr, this: Ptr) -> Ptr {
     let stock = unsafe { original(rules, this) };
     if session::coop_active()
         && let Some(base) = player::server()
+        && let Some(start) = spawns::of(unsafe { player::slot_of_entity(this) })
+    {
+        unsafe { start_at(base, start, this) };
+    } else if session::coop_active()
+        && let Some(base) = player::server()
         && let Some(other) = unsafe { partner(this) }
     {
         let set: player::SetVector =
@@ -362,6 +406,20 @@ unsafe extern "thiscall" fn spawn_spot(rules: Ptr, this: Ptr) -> Ptr {
         log("team: spawned where the other player is");
     }
     stock
+}
+
+// The map's own place for this player: position, body and view, as the game sets
+// them for its own start.
+unsafe fn start_at(base: usize, ([x, y, z], angles): spawns::Start, this: Ptr) {
+    for (function, value) in [
+        (player::SET_LOCAL_ORIGIN, [x, y, z + 1.0]),
+        (SET_LOCAL_ANGLES, angles),
+        (SNAP_EYE_ANGLES, angles),
+    ] {
+        let set: player::SetVector = unsafe { std::mem::transmute(base + function) };
+        unsafe { set(this, &value) };
+    }
+    log("team: spawned at the map's start for this player");
 }
 
 unsafe extern "thiscall" fn spawn(this: Ptr) {
@@ -424,7 +482,7 @@ unsafe fn landmark_origin(base: usize, landmark: Text) -> Option<Vector> {
 // The next map places everyone by their offset from the landmark. Someone far
 // from the exit would arrive inside a wall or under the world, or on top of the
 // shaft that the other went down. So whoever set it off, or else is nearest to
-// it, brings the other to their own place. The map's transition volume cannot be
+// it, brings the others to their own place. The map's transition volume cannot be
 // relied on for this: some exits have none, and then it accepts everyone.
 unsafe fn gather(landmark: Text) {
     let Some(base) = player::server() else { return };
@@ -433,7 +491,7 @@ unsafe fn gather(landmark: Text) {
     let Some(exit) = (unsafe { landmark_origin(base, landmark) }) else {
         return;
     };
-    let players = [HOST, GUEST].map(|slot| unsafe { player::in_slot(slot) });
+    let players: [_; PLAYERS] = std::array::from_fn(|i| unsafe { player::in_slot(HOST + i) });
     let away = |p: Ptr| distance(&unsafe { player::origin(p) }, &exit);
     let alive = |&p: &Ptr| unsafe { player::alive(p) };
     let first = unsafe { player::from_handle(LEADER.load(Ordering::Acquire)) }.filter(alive);
@@ -469,7 +527,7 @@ unsafe fn gather(landmark: Text) {
     }
 }
 
-fn request_save() {
+pub(super) fn request_save() {
     if let Ok(mut team) = TEAM.lock() {
         team.save = true;
     }
@@ -509,14 +567,16 @@ pub(crate) fn frame() {
         return;
     }
     let now = Instant::now();
-    let players = [HOST, GUEST].map(|slot| unsafe { player::connected(slot) });
+    let players: [_; PLAYERS] = std::array::from_fn(|i| unsafe { player::connected(HOST + i) });
 
     // A restored guest whose client is still on its way must not come to harm.
-    if players[GUEST - 1].is_none()
-        && !player::is_held()
-        && let Some(guest) = unsafe { player::in_slot(GUEST) }
-    {
-        unsafe { player::hold(guest) };
+    for (slot, player) in player::slots().zip(players).skip(1) {
+        if player.is_none()
+            && !player::is_held(slot)
+            && let Some(guest) = unsafe { player::in_slot(slot) }
+        {
+            unsafe { player::hold(guest) };
+        }
     }
     if players[HOST - 1].is_none() {
         return;
@@ -525,10 +585,15 @@ pub(crate) fn frame() {
         .iter()
         .flatten()
         .all(|&p| unsafe { player::alive(p) });
-    let all_dead = !players
-        .iter()
-        .flatten()
-        .any(|&p| unsafe { player::alive(p) });
+    let lost = unsafe { lost::state() };
+    let over = match lost {
+        Lost::Now => true,
+        Lost::UntilADeath => !all_alive,
+        Lost::No => !players
+            .iter()
+            .flatten()
+            .any(|&p| unsafe { player::alive(p) }),
+    };
 
     let Ok(mut team) = TEAM.lock() else { return };
     if team.sampled.is_none_or(|t| now.duration_since(t) >= SAMPLE) {
@@ -550,7 +615,7 @@ pub(crate) fn frame() {
     }
 
     let host_in = *team.host_in.get_or_insert(now);
-    if players[GUEST - 1].is_some() {
+    if players[HOST..].iter().any(Option::is_some) {
         team.both_in.get_or_insert(now);
     }
     if !team.started
@@ -563,8 +628,8 @@ pub(crate) fn frame() {
         team.save = true;
     }
 
-    team.stuck &= all_dead;
-    if all_dead && !team.stuck {
+    team.stuck &= over;
+    if over && !team.stuck {
         team.wiped.get_or_insert(now);
     }
     if let Some(wiped) = team.wiped {
@@ -574,19 +639,32 @@ pub(crate) fn frame() {
         team.wiped = None;
         team.save = false;
         if !checkpoint::ready() {
+            team.stuck = true;
+            drop(team);
+            if lost == Lost::Now {
+                unsafe { restart() };
+            }
             return;
         }
-        let allowed = RELOADS
-            .lock()
-            .is_ok_and(|mut last| may_reload(&mut last, now));
-        team.stuck = !allowed;
+        let since = team.both_in.or(team.host_in);
+        let played = since
+            .filter(|_| team.restored)
+            .map(|since| wiped.duration_since(since));
+        let doomed = is_doomed(&DOOMS, played);
+        let back = doomed && checkpoint::go_back();
+        team.stuck = doomed && !back && lost != Lost::Now;
+        let stuck = team.stuck;
         drop(team);
-        if allowed {
-            log("team: everyone died, loading the last checkpoint");
-            player::queue(c"mp_load\n");
-        } else {
+        if stuck {
             log("team: the checkpoint keeps killing you, so it was not reloaded");
+            return;
         }
+        log(if back {
+            "team: the checkpoint keeps killing you, loading the one before"
+        } else {
+            "team: loading the last checkpoint"
+        });
+        player::queue(c"mp_load\n");
         return;
     }
 
@@ -596,6 +674,7 @@ pub(crate) fn frame() {
         .flatten()
         .all(|&p| unsafe { player::flags(p) } & ON_GROUND != 0);
     if team.save
+        && lost == Lost::No
         && all_alive
         && all_standing
         && !unsafe { cameras::running() }
@@ -605,6 +684,14 @@ pub(crate) fn frame() {
         team.saved = Some(now);
         drop(team);
         player::queue(c"mp_save\n");
+    }
+}
+
+unsafe fn restart() {
+    let map = unsafe { player::map() }.to_string_lossy();
+    if let Ok(command) = CString::new(format!("map {map}\n")) {
+        log("team: no checkpoint yet, starting the level again");
+        player::queue(&command);
     }
 }
 
@@ -623,12 +710,13 @@ mod tests {
 
     #[test]
     fn a_save_that_keeps_killing_is_not_reloaded_forever() {
-        let start = Instant::now();
-        let after = |seconds| start + Duration::from_secs(seconds);
-        let mut last = None;
-        assert!(may_reload(&mut last, after(0)));
-        assert!(may_reload(&mut last, after(5)));
-        assert!(!may_reload(&mut last, after(10)));
-        assert!(may_reload(&mut last, after(60)));
+        let dooms = AtomicU32::new(0);
+        let played = |seconds| Some(Duration::from_secs(seconds));
+        assert!(!is_doomed(&dooms, None));
+        assert!(!is_doomed(&dooms, played(2)));
+        assert!(is_doomed(&dooms, played(2)));
+        assert!(!is_doomed(&dooms, played(2)));
+        assert!(!is_doomed(&dooms, played(20)));
+        assert!(!is_doomed(&dooms, played(2)));
     }
 }

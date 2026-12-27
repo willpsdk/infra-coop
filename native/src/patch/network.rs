@@ -1,15 +1,9 @@
-//! Lets the two people in a room play over Steam. The engine can already send
-//! its packets through Steam, but only for matches made by its own matchmaking.
-
 use super::{Edit, engine_base};
 use crate::online::SteamId;
 use crate::{CStr, Ptr, Text, room, steam};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-// engine.dll 6905. CBaseClientState's Steam account of the server. The engine
-// never clears it, and prefers it over the address when it is set.
 const SERVER_ID: usize = 0x60;
-// The engine's Steam sockets, and GetSteamIDForRemote in their vtable.
 const SOCKETS: usize = 0x0069_4610;
 const REMOTE_ID: usize = 7;
 
@@ -22,9 +16,6 @@ type Request = unsafe extern "thiscall" fn(Ptr, *const SteamId);
 type Restrict = unsafe extern "thiscall" fn(Ptr, Ptr, i32) -> bool;
 
 pub(super) const EDITS: &[Edit] = &[
-    // CBaseServer::CheckChallengeType turns away an empty Steam ticket, which is
-    // all a player has whose Steam is offline. The server does not check tickets
-    // while sv_lan is on.
     Edit::bytes(0x0013_3AC3, &[0x8D, 0x43, 0xFF], &[0x89, 0xD8, 0x90]),
     Edit::hook(
         0x0034_0048,
@@ -32,14 +23,12 @@ pub(super) const EDITS: &[Edit] = &[
         || connect as *const () as usize,
         &CONNECT,
     ),
-    // The callback for a P2PSessionRequest_t, inside the sockets object.
     Edit::hook(
         0x0069_4624,
         0x001A_A990,
         || request as *const () as usize,
         &REQUEST,
     ),
-    // CGameServer::CheckIPRestrictions
     Edit::hook(
         0x0035_0DBC,
         0x0013_3BF0,
@@ -65,7 +54,6 @@ unsafe extern "thiscall" fn connect(client: Ptr, public: Text, private: Text) {
     }
 }
 
-// Someone wants to send us packets through Steam.
 unsafe extern "thiscall" fn request(sockets: Ptr, from: *const SteamId) {
     let id = unsafe { from.read_unaligned() };
     if room::is_member(id) {
@@ -76,10 +64,27 @@ unsafe extern "thiscall" fn request(sockets: Ptr, from: *const SteamId) {
     unsafe { original(sockets, from) };
 }
 
-// A LAN server turns away every address from outside, and the made-up address
-// of a Steam connection counts as one.
+type Remote = unsafe extern "thiscall" fn(Ptr, Ptr) -> SteamId;
+
+unsafe fn account(base: usize, address: Ptr) -> SteamId {
+    let sockets = (base + SOCKETS) as Ptr;
+    let remote: Remote = unsafe { std::mem::transmute(crate::command::method(sockets, REMOTE_ID)) };
+    unsafe { remote(sockets, address) }
+}
+
+pub(super) unsafe fn identity(address: Ptr) -> Option<u64> {
+    const IP: u32 = 3;
+    let parts = unsafe { address.cast::<[u32; 3]>().read() };
+    if parts[0] != IP {
+        return None;
+    }
+    match unsafe { account(engine_base()?, address) } {
+        0 => Some(u64::from(parts[1]) << 16 | u64::from(parts[2] & 0xFFFF)),
+        account => Some(account),
+    }
+}
+
 unsafe extern "thiscall" fn restrict(server: Ptr, address: Ptr, socket: i32) -> bool {
-    type Remote = unsafe extern "thiscall" fn(Ptr, Ptr) -> SteamId;
     let original: Restrict = unsafe { std::mem::transmute(RESTRICT.load(Ordering::Acquire)) };
     if unsafe { original(server, address, socket) } {
         return true;
@@ -87,7 +92,5 @@ unsafe extern "thiscall" fn restrict(server: Ptr, address: Ptr, socket: i32) -> 
     let Some(base) = engine_base() else {
         return false;
     };
-    let sockets = (base + SOCKETS) as Ptr;
-    let remote: Remote = unsafe { std::mem::transmute(crate::command::method(sockets, REMOTE_ID)) };
-    room::is_member(unsafe { remote(sockets, address) })
+    room::is_member(unsafe { account(base, address) })
 }

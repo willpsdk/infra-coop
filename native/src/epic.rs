@@ -4,6 +4,7 @@
 
 mod api;
 mod parts;
+pub(crate) mod voice;
 
 use crate::online::{Call, Refusal, SteamId};
 use crate::{CStr, Ptr, Text, console::log, room, steam};
@@ -19,7 +20,7 @@ use std::time::{Duration, Instant};
 const LIBRARY: &str = "EOSSDK-Win32-Shipping.dll";
 const SETTINGS: &str = "settings.txt";
 // Makes a code a valid lobby id, and keeps versions of the mod apart.
-const LOBBY_PREFIX: &str = "infra_mp_1_";
+const LOBBY_PREFIX: &str = "infra_mp_2_";
 const LOBBY: SteamId = 1;
 const KEY_NAME: &str = "infra_mp_name";
 const NAME_LENGTH: usize = 32;
@@ -35,6 +36,9 @@ struct Handles {
     connect: usize,
     lobby: usize,
     p2p: usize,
+    // Epic's own voice chat, and the sound of it.
+    voice: usize,
+    audio: usize,
     thread: ThreadId,
 }
 
@@ -53,6 +57,8 @@ struct State {
     users: HashMap<SteamId, usize>,
     calls: u64,
     answers: HashMap<u64, Code>,
+    // The last call that asked for a voice room, too.
+    attempt: Option<voice::Attempt>,
     // The room's lobby, and what it should say.
     lobby: Option<CString>,
     wanted: BTreeMap<CString, CString>,
@@ -101,19 +107,7 @@ fn describe(code: Code) -> String {
 
 // The library and the settings sit in a folder next to the plugin.
 fn folder() -> Option<PathBuf> {
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetModuleHandleA(name: Text) -> Ptr;
-        fn GetModuleFileNameW(module: Ptr, name: *mut u16, size: u32) -> u32;
-    }
-    use std::os::windows::ffi::OsStringExt;
-    let mut name = [0u16; 1024];
-    let length = unsafe {
-        let module = GetModuleHandleA(c"infra_mp.dll".as_ptr());
-        GetModuleFileNameW(module, name.as_mut_ptr(), name.len() as u32)
-    };
-    let path = PathBuf::from(std::ffi::OsString::from_wide(&name[..length as usize]));
-    Some(path.parent()?.join("infra_mp_epic"))
+    Some(crate::plugin_folder()?.join("infra_mp_epic"))
 }
 
 #[derive(Debug, PartialEq)]
@@ -168,7 +162,10 @@ fn open() -> Result<Handles, String> {
     if result != SUCCESS {
         return Err(format!("the Epic library did not start ({result})"));
     }
-    let options = Platform {
+    let sound = voice::sound_library();
+    let windows = voice::windows(sound.as_ref());
+    let with_voice = voice::options(&windows);
+    let mut options = Platform {
         version: 14,
         reserved: null_mut(),
         product: settings.product.as_ptr(),
@@ -183,19 +180,36 @@ fn open() -> Result<Handles, String> {
         flags: NO_OVERLAY,
         cache: null(),
         tick_budget: 0,
-        rest: [null_mut(); 4],
+        voice: if sound.is_some() {
+            &raw const with_voice
+        } else {
+            null()
+        },
+        rest: [null_mut(); 3],
     };
-    let platform = unsafe { (api.create_platform)(&raw const options) };
+    let mut platform = unsafe { (api.create_platform)(&raw const options) };
+    if platform.is_null() && sound.is_some() {
+        options.voice = null();
+        platform = unsafe { (api.create_platform)(&raw const options) };
+    }
     if platform.is_null() {
         return Err(format!("Epic did not accept the values in {SETTINGS}"));
     }
     unsafe {
+        let voice = (api.voice)(platform);
+        let audio = if voice.is_null() {
+            null_mut()
+        } else {
+            (api.audio)(voice)
+        };
         Ok(Handles {
             api,
             platform: platform as usize,
             connect: (api.connect)(platform) as usize,
             lobby: (api.lobby)(platform) as usize,
             p2p: (api.p2p)(platform) as usize,
+            voice: voice as usize,
+            audio: audio as usize,
             thread: std::thread::current().id(),
         })
     }
@@ -213,6 +227,7 @@ pub(crate) fn start() -> Result<(), String> {
                 users: HashMap::new(),
                 calls: 0,
                 answers: HashMap::new(),
+                attempt: None,
                 lobby: None,
                 wanted: BTreeMap::new(),
                 changed: false,
@@ -486,79 +501,102 @@ fn lobby_id(code: &str) -> CString {
 }
 
 pub(crate) fn create_lobby(members: u32, code: &str) -> Option<Call> {
-    let (h, me) = (handles()?, me()?);
-    leave_lobby();
-    let (lobby, call) = (lobby_id(code), next_call());
-    let options = CreateLobby {
-        version: 10,
-        me,
-        members,
-        permission: 0,
-        presence: 0,
-        invites: 0,
-        bucket: c"infra_mp".as_ptr(),
-        no_host_migration: 1,
-        voice: 0,
-        voice_options: null_mut(),
-        lobby: lobby.as_ptr(),
-        join_by_id: 1,
-        rejoin_needs_invite: 0,
-        platforms: null(),
-        platform_count: 0,
-        no_crossplay: 0,
-        voice_join: 0,
-    };
-    unsafe {
-        (h.api.create_lobby)(
-            h.lobby as Ptr,
-            &raw const options,
-            call as usize as Ptr,
-            inside,
-        );
-    }
-    Some(Call(call))
+    enter(code, Some(members))
 }
 
 pub(crate) fn join_lobby(code: &str) -> Option<Call> {
-    let (h, me) = (handles()?, me()?);
+    enter(code, None)
+}
+
+fn enter(code: &str, members: Option<u32>) -> Option<Call> {
+    let (h, _) = (handles()?, me()?);
     leave_lobby();
-    let (lobby, call) = (lobby_id(code), next_call());
-    let options = JoinLobby {
-        version: 3,
-        lobby: lobby.as_ptr(),
-        me,
-        presence: 0,
-        voice_options: null_mut(),
-        no_crossplay: 0,
-        voice_join: 0,
+    let attempt = voice::Attempt {
+        call: next_call(),
+        lobby: lobby_id(code),
+        members,
     };
-    unsafe {
-        (h.api.join_lobby)(
-            h.lobby as Ptr,
-            &raw const options,
-            call as usize as Ptr,
-            inside,
-        );
+    let with_voice = h.audio != 0 && voice::possible();
+    if with_voice {
+        with(|state| state.attempt = Some(attempt.clone()));
     }
-    Some(Call(call))
+    ask(&attempt, with_voice);
+    Some(Call(attempt.call))
+}
+
+fn ask(attempt: &voice::Attempt, with_voice: bool) {
+    let (Some(h), Some(me)) = (handles(), me()) else {
+        return;
+    };
+    let by_hand = voice::by_hand();
+    let voice_options = if with_voice {
+        voice::leave_voices_alone();
+        &raw const by_hand
+    } else {
+        null()
+    };
+    // Without it, the voice room of somebody else's lobby is left alone.
+    let voice_join = i32::from(!with_voice);
+    let (lobby, data) = (attempt.lobby.as_ptr(), attempt.call as usize as Ptr);
+    if let Some(members) = attempt.members {
+        let options = CreateLobby {
+            version: 10,
+            me,
+            members,
+            permission: 0,
+            presence: 0,
+            invites: 0,
+            bucket: c"infra_mp".as_ptr(),
+            no_host_migration: 1,
+            voice: i32::from(with_voice),
+            voice_options,
+            lobby,
+            join_by_id: 1,
+            rejoin_needs_invite: 0,
+            platforms: null(),
+            platform_count: 0,
+            no_crossplay: 0,
+            voice_join: 0,
+        };
+        unsafe { (h.api.create_lobby)(h.lobby as Ptr, &raw const options, data, inside) };
+    } else {
+        let options = JoinLobby {
+            version: 3,
+            lobby,
+            me,
+            presence: 0,
+            voice_options,
+            no_crossplay: 0,
+            voice_join,
+        };
+        unsafe { (h.api.join_lobby)(h.lobby as Ptr, &raw const options, data, inside) };
+    }
 }
 
 unsafe extern "system" fn inside(answer: *const Answer) {
     let answer = unsafe { &*answer };
+    let call = answer.data as usize as u64;
+    if let Some(attempt) = voice::again(call, answer.result) {
+        voice::refused(answer.result);
+        return ask(&attempt, false);
+    }
     if answer.result != SUCCESS {
         log(&format!("epic: {}", describe(answer.result)));
     }
+    let lobby = (answer.result == SUCCESS && !answer.subject.is_null())
+        .then(|| unsafe { CStr::from_ptr(answer.subject.cast()) }.to_owned());
     with(|state| {
-        state
-            .answers
-            .insert(answer.data as usize as u64, answer.result);
-        if answer.result == SUCCESS && !answer.subject.is_null() {
-            state.lobby = Some(unsafe { CStr::from_ptr(answer.subject.cast()) }.to_owned());
+        state.answers.insert(call, answer.result);
+        if lobby.is_some() {
+            state.lobby.clone_from(&lobby);
             state.wanted.clear();
             // Says who has come in.
             state.changed = true;
         }
     });
+    if let Some(lobby) = lobby {
+        voice::enter(&lobby);
+    }
 }
 
 pub(crate) fn entered(call: Call) -> Option<Result<SteamId, Refusal>> {
@@ -584,6 +622,7 @@ pub(crate) fn leave_lobby() {
     let (Some(h), Some(me), Some(Some(lobby))) = (handles(), me(), left) else {
         return;
     };
+    voice::leave();
     let hosting = owner() == my_id();
     for other in members().into_iter().filter(|&id| Some(id) != my_id()) {
         close(other);
@@ -795,7 +834,7 @@ unsafe extern "system" fn asked(request: *const Request) {
     let Some(id) = remember(unsafe { (*request).other }) else {
         return;
     };
-    // Only the two people in the room may send each other packets.
+    // Only the people in the room may send each other packets.
     if room::is_member(id) {
         accept(id);
     }

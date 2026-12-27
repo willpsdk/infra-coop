@@ -64,7 +64,15 @@ class InstallationTests(unittest.TestCase):
                              {"player.mdl", "player.vvd", "player.dx90.vtx"})
             self.assertEqual((slot / "player.mdl").read_bytes()[:4], b"IDST")
             materials = Path(root, "infra/materials/models/player/mark")
-            self.assertEqual(len(list(materials.iterdir())), 7)
+            self.assertEqual(len(list(materials.iterdir())), 15)
+            # The badge of each player, which the native part draws.
+            model = (slot / "player.mdl").read_bytes()
+            source = (native.ROOT / "src/patch/badge.rs").read_text("utf8")
+            for badge in ("mark_badge_%d" % slot for slot in (1, 2, 3, 4)):
+                self.assertIn(badge.encode() + b"\0", model)
+                self.assertIn('c"models/player/mark/%s"' % badge, source)
+                self.assertIn(badge, (materials / (badge + ".vmt")).read_text("utf8"))
+                self.assertTrue((materials / (badge + ".vtf")).is_file())
 
     def test_menu_pages_come_and_go(self):
         with tempfile.TemporaryDirectory() as root:
@@ -73,13 +81,51 @@ class InstallationTests(unittest.TestCase):
             screens.mkdir(parents=True)
             (screens / "infra_menu_main.res").write_bytes(b"stock")
             install.commit(native.page_files(game, False))
-            source = (native.ROOT / "src/patch/menu.rs").read_text("utf8")
+            source = "".join((native.ROOT / "src/patch" / name).read_text("utf8")
+                             for name in ("menu.rs", "radio/screen.rs"))
             for page in screens.glob("infra_mp_*.res"):
                 if page.name != "infra_mp_lobby.res":
                     self.assertIn(page.name, source)
-            self.assertEqual(len(list(screens.iterdir())), 9)
+            self.assertEqual(len(list(screens.iterdir())), 15)
             install.commit(native.page_files(game, True))
             self.assertEqual([f.name for f in screens.iterdir()], ["infra_menu_main.res"])
+
+    def test_the_walkie_talkie_comes_and_goes(self):
+        with tempfile.TemporaryDirectory() as root:
+            game = Namespace(path=lambda name: str(Path(root, name)))
+            models = Path(root, "infra/models/weapons")
+            install.commit(native.walkie_files(game, False))
+            source = "".join((native.ROOT / "src/patch" / name).read_text("utf8")
+                             for name in ("radio.rs", "held.rs"))
+            shown = sorted(models.glob("*.mdl"))
+            self.assertEqual(len(shown), 3)
+            for model in shown:
+                self.assertIn("models/weapons/" + model.name, source)
+            self.assertIn(native.MICROPHONE.rpartition("/")[2],
+                          (native.ROOT / "src/patch/talk/choice.rs").read_text("utf8"))
+            install.commit(native.walkie_files(game, True))
+            self.assertEqual([f for f in Path(root).rglob("*") if f.is_file()], [])
+
+    def test_the_outfits_come_and_go(self):
+        with tempfile.TemporaryDirectory() as root:
+            game = Namespace(path=lambda name: str(Path(root, name)))
+            install.commit(native.outfit_files(game, False))
+            source = (native.ROOT / "src/patch/outfit/looks.rs").read_text("utf8")
+            models = sorted(Path(root, "infra/models/infra_mp").glob("*.mdl"))
+            self.assertEqual(len(models), 9)
+            for model in models:
+                self.assertIn("models/infra_mp/" + model.name, source)
+                for end in (".vvd", ".dx90.vtx"):
+                    self.assertTrue(model.with_suffix(end).is_file())
+            pictures = Path(root, "infra/materials/vgui/infra_mp")
+            self.assertEqual(len(list(pictures.glob("*.vtf"))), 120)
+            for picture in pictures.glob("*.vmt"):
+                self.assertIn("vgui/infra_mp/" + picture.stem, picture.read_text("utf8"))
+                self.assertTrue(picture.with_suffix(".vtf").is_file())
+            self.assertIn(native.CHOSEN_OUTFIT.rpartition("/")[2],
+                          (native.ROOT / "src/patch/outfit.rs").read_text("utf8"))
+            install.commit(native.outfit_files(game, True))
+            self.assertEqual([f for f in Path(root).rglob("*") if f.is_file()], [])
 
     def test_epic_settings_keep_a_filled_in_secret(self):
         example = (native.EPIC / native.EPIC_EXAMPLE).read_bytes()

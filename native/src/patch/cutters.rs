@@ -1,11 +1,11 @@
-use super::{Edit, aboard};
-use crate::patch::player::{self, GUEST, HOST};
-use crate::{Ptr, Text, console::log};
+use super::{Edit, aboard, button};
+use crate::patch::player;
+use crate::{Ptr, Text, console::log, session};
 use std::ffi::CStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 // The campaign has no bolt cutter item. Picking them up unlocks a button on the
-// chain for everyone. Remember who took them and keep it locked for the other.
+// chain for everyone. Remember who took them and keep it locked for the others.
 struct Cutters {
     map: &'static CStr,
     // Saved with the game, so the owner survives a reload.
@@ -50,7 +50,12 @@ const CUTTERS: &[Cutters] = &[
 const INFRA_USE: usize = 0x0028_D060;
 const BASE_USE: usize = 0x000B_6500;
 const DOOR_LOCKED: usize = 0x410;
+const USE_TOGGLE: i32 = 3;
+const USE_SLOT: usize = 0x194;
 const BUTTON_LOCKED: usize = 0x414;
+const FIRE_OUTPUT: usize = 0x000E_9B50;
+const FIRST_OUTPUT: usize = 0x510;
+const SECOND_OUTPUT: usize = 0x540;
 const GLOBAL_INDEX: usize = 0x0015_8530;
 const GLOBAL_ADD: usize = 0x0015_8A10;
 const GLOBAL_SET: usize = 0x0015_8420;
@@ -59,6 +64,10 @@ const GLOBAL_GET: usize = 0x0015_85C0;
 static INFRA_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static BASE_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 
+static FIRST_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+static SECOND_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+
+type Fire = unsafe extern "thiscall" fn(Ptr, Ptr, Ptr, f32);
 type Use = unsafe extern "thiscall" fn(Ptr, Ptr, Ptr, i32, f32);
 
 pub(super) const EDITS: &[Edit] = &[
@@ -74,7 +83,39 @@ pub(super) const EDITS: &[Edit] = &[
         || use_base as *const () as usize,
         &BASE_ORIGINAL,
     ),
+    Edit::call(
+        0x0028_D0B9,
+        FIRE_OUTPUT,
+        || fire_first as *const () as usize,
+        &FIRST_ORIGINAL,
+    ),
+    Edit::call(
+        0x0028_D0CF,
+        FIRE_OUTPUT,
+        || fire_second as *const () as usize,
+        &SECOND_ORIGINAL,
+    ),
 ];
+
+fn source(output: Ptr, offset: usize, caller: Ptr, coop: bool) -> Ptr {
+    if coop {
+        output.wrapping_byte_sub(offset)
+    } else {
+        caller
+    }
+}
+
+unsafe extern "thiscall" fn fire_first(output: Ptr, user: Ptr, caller: Ptr, delay: f32) {
+    let original: Fire = unsafe { std::mem::transmute(FIRST_ORIGINAL.load(Ordering::Acquire)) };
+    let from = source(output, FIRST_OUTPUT, caller, session::coop_active());
+    unsafe { original(output, user, from, delay) };
+}
+
+unsafe extern "thiscall" fn fire_second(output: Ptr, user: Ptr, caller: Ptr, delay: f32) {
+    let original: Fire = unsafe { std::mem::transmute(SECOND_ORIGINAL.load(Ordering::Acquire)) };
+    let from = source(output, SECOND_OUTPUT, caller, session::coop_active());
+    unsafe { original(output, user, from, delay) };
+}
 
 fn same(a: &CStr, b: &CStr) -> bool {
     a.to_bytes().eq_ignore_ascii_case(b.to_bytes())
@@ -115,8 +156,8 @@ unsafe fn set_owner(name: &CStr, slot: usize) {
 
 // The chain stays shut only while its owner is there to open it.
 fn denied(owner: usize, user: usize, owner_present: bool) -> bool {
-    (HOST..=GUEST).contains(&owner)
-        && (HOST..=GUEST).contains(&user)
+    player::slots().contains(&owner)
+        && player::slots().contains(&user)
         && owner != user
         && owner_present
 }
@@ -140,7 +181,7 @@ unsafe fn pressed(button: Ptr, user: Ptr, lock: Option<usize>, press: impl FnOnc
             let before = unsafe { locked.replace(1) };
             press();
             unsafe { locked.write(before) };
-            log("cutters: the other player has them");
+            log("cutters: another player has them");
             return;
         }
     }
@@ -159,12 +200,25 @@ unsafe fn pressed(button: Ptr, user: Ptr, lock: Option<usize>, press: impl FnOnc
 unsafe extern "thiscall" fn use_infra(this: Ptr, user: Ptr, caller: Ptr, kind: i32, value: f32) {
     let original: Use = unsafe { std::mem::transmute(INFRA_ORIGINAL.load(Ordering::Acquire)) };
     unsafe {
-        pressed(this, user, Some(DOOR_LOCKED), || {
-            aboard::pressed(this, user, DOOR_LOCKED, || {
-                original(this, user, caller, kind, value)
+        button::pressed(this, user, || {
+            pressed(this, user, Some(DOOR_LOCKED), || {
+                aboard::pressed(this, user, DOOR_LOCKED, || {
+                    original(this, user, caller, kind, value)
+                });
             });
         });
     }
+}
+
+pub(super) unsafe fn is_button(entity: Ptr) -> bool {
+    unsafe {
+        *(*entity.cast::<*const usize>()).byte_add(USE_SLOT) == use_infra as *const () as usize
+    }
+}
+
+pub(super) unsafe fn press(button: Ptr, user: Ptr) {
+    let original: Use = unsafe { std::mem::transmute(INFRA_ORIGINAL.load(Ordering::Acquire)) };
+    unsafe { original(button, user, user, USE_TOGGLE, 0.0) };
 }
 
 unsafe extern "thiscall" fn use_base(this: Ptr, user: Ptr, caller: Ptr, kind: i32, value: f32) {
@@ -181,6 +235,19 @@ unsafe extern "thiscall" fn use_base(this: Ptr, user: Ptr, caller: Ptr, kind: i3
 #[cfg(test)]
 mod tests {
     use super::*;
+    const HOST: usize = 1;
+    const GUEST: usize = 4;
+
+    #[test]
+    fn a_button_that_removes_itself_spares_the_player() {
+        let button = 0x1000 as Ptr;
+        let user = 0x9000 as Ptr;
+        for offset in [FIRST_OUTPUT, SECOND_OUTPUT] {
+            let output = button.wrapping_byte_add(offset);
+            assert_eq!(source(output, offset, user, true), button);
+            assert_eq!(source(output, offset, user, false), user);
+        }
+    }
 
     #[test]
     fn only_the_owner_cuts_while_present() {

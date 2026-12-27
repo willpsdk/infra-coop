@@ -1,10 +1,25 @@
 use crate::{Ptr, Text, command::method, session};
 use std::ffi::CStr;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::ops::RangeInclusive;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 // server.dll 6905. Slot numbers are 1-based, the host is always slot 1.
 pub(crate) const HOST: usize = 1;
-pub(crate) const GUEST: usize = 2;
+// How many can play together.
+pub(crate) const PLAYERS: usize = 4;
+
+pub(crate) fn slots() -> RangeInclusive<usize> {
+    HOST..=PLAYERS
+}
+
+// Everyone who is in the game, with their slots, the host first.
+pub(crate) unsafe fn everyone() -> impl Iterator<Item = (usize, Ptr)> {
+    slots().filter_map(|slot| Some((slot, unsafe { connected(slot) }?)))
+}
+
+pub(crate) unsafe fn others(slot: usize) -> impl Iterator<Item = (usize, Ptr)> {
+    unsafe { everyone() }.filter(move |&(other, _)| other != slot)
+}
 
 const GLOBALS: usize = 0x0078_BD00;
 const ENTITIES: usize = 0x0069_0770;
@@ -38,9 +53,13 @@ const ORIGIN: usize = 0x1CC;
 const ANGLES: usize = 0x1D8;
 pub(super) const SET_LOCAL_ORIGIN: usize = 0x000B_E2B0;
 const PHYSICS_BODY: usize = 0x14C;
+// CBaseEntity::EyePosition and EyeAngles
+const EYE_POSITION: usize = 0x200 / 4;
+const EYE_ANGLES: usize = 0x204 / 4;
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
-static HELD: AtomicBool = AtomicBool::new(false);
+// One bit per slot.
+static HELD: AtomicUsize = AtomicUsize::new(0);
 
 pub(crate) type Vector = [f32; 3];
 
@@ -76,13 +95,17 @@ pub(crate) unsafe fn edict(slot: usize) -> Ptr {
 }
 
 pub(crate) unsafe fn slot_of(target: Ptr) -> usize {
-    (HOST..=GUEST)
+    slots()
         .find(|&slot| unsafe { edict(slot) } == target && !target.is_null())
         .unwrap_or(0)
 }
 
 // The player entity on an edict, if the edict carries one.
 pub(crate) unsafe fn on_edict(edict: Ptr) -> Option<Ptr> {
+    unsafe { entity_on(edict) }.filter(|&entity| unsafe { is_player(entity) })
+}
+
+pub(crate) unsafe fn entity_on(edict: Ptr) -> Option<Ptr> {
     if edict.is_null() {
         return None;
     }
@@ -93,7 +116,7 @@ pub(crate) unsafe fn on_edict(edict: Ptr) -> Option<Ptr> {
     }
     let get: GetEntity = unsafe { std::mem::transmute(method(unknown, 5)) };
     let entity = unsafe { get(unknown) };
-    (!entity.is_null() && unsafe { is_player(entity) }).then_some(entity)
+    (!entity.is_null()).then_some(entity)
 }
 
 pub(crate) unsafe fn in_slot(slot: usize) -> Option<Ptr> {
@@ -170,7 +193,7 @@ unsafe fn set_solid(base: usize, player: Ptr, solid: bool) {
 // keep the entity with its items, batteries and position for the next join.
 pub(crate) unsafe fn hold(player: Ptr) {
     let Some(base) = server() else { return };
-    HELD.store(true, Ordering::Release);
+    HELD.fetch_or(1 << unsafe { slot_of_entity(player) }, Ordering::AcqRel);
     unsafe {
         set_flag(base, player, FLAGS_REMOVE, FL_AIMTARGET);
         for flag in [FL_GODMODE, FL_NOTARGET, FL_DONTTOUCH] {
@@ -195,7 +218,7 @@ unsafe fn set_moving(player: Ptr, moving: bool) {
 
 pub(crate) unsafe fn release(player: Ptr) {
     let Some(base) = server() else { return };
-    HELD.store(false, Ordering::Release);
+    HELD.fetch_and(!(1 << unsafe { slot_of_entity(player) }), Ordering::AcqRel);
     unsafe {
         for flag in [FL_GODMODE, FL_NOTARGET, FL_DONTTOUCH] {
             set_flag(base, player, FLAGS_REMOVE, flag);
@@ -206,13 +229,13 @@ pub(crate) unsafe fn release(player: Ptr) {
     }
 }
 
-pub(crate) fn is_held() -> bool {
-    HELD.load(Ordering::Acquire)
+pub(crate) fn is_held(slot: usize) -> bool {
+    HELD.load(Ordering::Acquire) & (1 << slot) != 0
 }
 
 // Holding is process state, the restored or new entity starts without it.
 pub(crate) fn forget_hold() {
-    HELD.store(false, Ordering::Release);
+    HELD.store(0, Ordering::Release);
 }
 
 // The player in a slot that has a client behind it.
@@ -224,8 +247,17 @@ pub(crate) unsafe fn connected(slot: usize) -> Option<Ptr> {
     unsafe { on_edict(edict) }
 }
 
+// A body that nobody plays: whoever left it may come back for their things, also
+// from a saved game.
+pub(crate) unsafe fn left_behind(slot: usize) -> Option<Ptr> {
+    if unsafe { connected(slot) }.is_some() {
+        return None;
+    }
+    unsafe { in_slot(slot) }
+}
+
 pub(crate) unsafe fn slot_of_entity(entity: Ptr) -> usize {
-    (HOST..=GUEST)
+    slots()
         .find(|&slot| !entity.is_null() && unsafe { in_slot(slot) } == Some(entity))
         .unwrap_or(0)
 }
@@ -278,6 +310,17 @@ pub(crate) unsafe fn origin(entity: Ptr) -> Vector {
         unsafe { calculate(entity) };
     }
     unsafe { *entity.byte_add(ORIGIN).cast() }
+}
+
+// Where someone looks from, and which way.
+pub(crate) unsafe fn eyes(player: Ptr) -> (Vector, Vector) {
+    type Position = unsafe extern "thiscall" fn(Ptr, *mut Vector) -> *mut Vector;
+    type Angles = unsafe extern "thiscall" fn(Ptr) -> *const Vector;
+    let position: Position = unsafe { std::mem::transmute(method(player, EYE_POSITION)) };
+    let angles: Angles = unsafe { std::mem::transmute(method(player, EYE_ANGLES)) };
+    let mut eyes = [0.0; 3];
+    unsafe { position(player, &mut eyes) };
+    (eyes, unsafe { *angles(player) })
 }
 
 // A place as something in the world has it, which may itself move and turn.

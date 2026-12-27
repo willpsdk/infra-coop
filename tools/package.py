@@ -10,7 +10,7 @@ sys.path.insert(0, str(ROOT))
 
 from patcher import native  # noqa: E402
 
-TEXT = {".cmd", ".ps1", ".txt"}
+TEXT = {".bat", ".cmd", ".ps1", ".txt"}
 NOTICES = "ThirdPartySoftwareNotice.txt"
 
 
@@ -24,11 +24,12 @@ def game_files():
         files["scripts/screens/" + page.name] = page.read_bytes()
     for name in (native.EPIC_LIBRARY, native.EPIC_SETTINGS):
         files["addons/infra_mp_epic/" + name] = (native.EPIC / name).read_bytes()
-    mark = ROOT / "assets" / "mark"
-    for folder in ("models", "materials"):
-        for file in (mark / folder).rglob("*"):
-            if file.is_file():
-                files[file.relative_to(mark).as_posix()] = file.read_bytes()
+    for name in ("mark", "walkie", "outfit"):
+        source = ROOT / "assets" / name
+        for folder in ("models", "materials", "scripts"):
+            for file in (source / folder).rglob("*"):
+                if file.is_file():
+                    files[file.relative_to(source).as_posix()] = file.read_bytes()
     return files
 
 
@@ -46,6 +47,7 @@ def package(version=None):
     files["files/Epic notices.txt"] = (native.EPIC / NOTICES).read_bytes()
     files["Install.cmd"] = (own / "Install.cmd").read_bytes()
     files["Uninstall.cmd"] = (own / "Uninstall.cmd").read_bytes()
+    files["Second INFRA.bat"] = (own / "Second INFRA.bat").read_bytes()
     files["READ ME FIRST.txt"] = (own / "README.txt").read_bytes()
 
     name = f"INFRA-Co-op-{version or datetime.date.today()}"

@@ -11,10 +11,29 @@ mod patch;
 mod room;
 mod session;
 mod steam;
+mod talk;
 
 use callbacks::*;
 use std::ffi::{CStr, c_char, c_void};
+use std::path::PathBuf;
 use std::ptr;
+
+// Where the plugin is, inside the game's own folder.
+fn plugin_folder() -> Option<PathBuf> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleA(name: Text) -> Ptr;
+        fn GetModuleFileNameW(module: Ptr, name: *mut u16, size: u32) -> u32;
+    }
+    use std::os::windows::ffi::OsStringExt;
+    let mut name = [0u16; 1024];
+    let length = unsafe {
+        let module = GetModuleHandleA(c"infra_mp.dll".as_ptr());
+        GetModuleFileNameW(module, name.as_mut_ptr(), name.len() as u32)
+    };
+    let path = PathBuf::from(std::ffi::OsString::from_wide(&name[..length as usize]));
+    Some(path.parent()?.to_path_buf())
+}
 
 type Ptr = *mut c_void;
 type Text = *const c_char;

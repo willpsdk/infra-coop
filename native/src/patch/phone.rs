@@ -1,7 +1,7 @@
 //! The pause menu on the phone. Only the host can save and load a co-op game,
 //! so the guest's buttons for it are off. They would start a game of their own.
 
-use super::{Edit, menu, restore::retry, story};
+use super::{Edit, menu, player, radio, restore::retry, story};
 use crate::{Ptr, Text, session};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -45,6 +45,7 @@ fn needs_host(command: &str) -> bool {
     }
 }
 
+const LAST_SAVE: &str = "reload";
 const SKIP_INTRO: &str = "engine ent_fire player_leaves trigger";
 
 unsafe extern "thiscall" fn command(this: Ptr, command: Text) {
@@ -57,13 +58,17 @@ unsafe extern "thiscall" fn command(this: Ptr, command: Text) {
         story::skip_intro();
         return unsafe { original(this, c"engine gameui_hide".as_ptr()) };
     }
+    if asked.trim().eq_ignore_ascii_case(LAST_SAVE) && session::coop_active() {
+        player::queue(c"mp_load\n");
+        return unsafe { original(this, c"engine gameui_hide".as_ptr()) };
+    }
     unsafe { original(this, command) };
 }
 
 unsafe extern "thiscall" fn load(this: Ptr, file: Text, path: Text, keys: Ptr, when: Ptr) {
     DONE.store(0, Ordering::Release);
     let original: menu::LoadSettings = unsafe { std::mem::transmute(LOAD.load(Ordering::Acquire)) };
-    unsafe { original(this, file, path, keys, when) };
+    unsafe { radio::screen::load_settings(original, this, file, path, keys, when) };
 }
 
 unsafe extern "thiscall" fn think(this: Ptr) {

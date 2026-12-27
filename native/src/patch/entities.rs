@@ -7,6 +7,7 @@ const ENTITIES: usize = 0x005E_5C98;
 const SLOTS: usize = 2048;
 const SLOT: usize = 16;
 const FIRST: usize = 4;
+const PLAYER: usize = 0x004E_0B2C;
 
 unsafe fn list(base: usize) -> Option<Ptr> {
     let list = unsafe { *((base + ENTITIES) as *const Ptr) };
@@ -26,10 +27,20 @@ pub(super) unsafe fn from_handle(base: usize, holder: Ptr, offset: usize) -> Opt
 }
 
 pub(super) unsafe fn all(base: usize) -> impl Iterator<Item = Ptr> {
+    unsafe { all_from(base, 1) }
+}
+
+pub(super) unsafe fn all_from(base: usize, first: usize) -> impl Iterator<Item = Ptr> {
     unsafe { list(base) }
         .into_iter()
-        .flat_map(|list| {
-            (1..SLOTS).map(move |slot| unsafe { *list.byte_add(slot * SLOT).cast::<Ptr>() })
+        .flat_map(move |list| {
+            (first..SLOTS).map(move |slot| unsafe { *list.byte_add(slot * SLOT).cast::<Ptr>() })
         })
         .filter(|entity| !entity.is_null())
+}
+
+// Players have the slots with their own numbers.
+pub(super) unsafe fn in_slot(base: usize, slot: usize) -> Option<Ptr> {
+    let entity = unsafe { *list(base)?.byte_add(slot * SLOT).cast::<Ptr>() };
+    (!entity.is_null() && unsafe { *entity.cast::<usize>() } == base + PLAYER).then_some(entity)
 }
