@@ -27,6 +27,10 @@ const BODY: usize = 0x0AB0;
 const FLEX: usize = 0x0E58;
 const FLEXES: usize = 96;
 
+const MODEL: usize = 0x68;
+const MODEL_INDEX: usize = 0x0003_2C90;
+const RESET: usize = 0x0002_D4B0;
+
 const ATTACHMENT: usize = 0x0002_2850;
 const PLACE: usize = 0x0002_2780;
 const SETUP_BONES: usize = 13;
@@ -45,6 +49,9 @@ type Matrix = [[f32; 4]; 3];
 static VALIDATE_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static ATTACHMENT_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static PLACE_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+static MODEL_INDEX_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+static RESET_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+static UNCHANGED: AtomicUsize = AtomicUsize::new(0);
 
 pub(super) const EDITS: &[Edit] = &[
     Edit::hook(
@@ -64,6 +71,18 @@ pub(super) const EDITS: &[Edit] = &[
         PLACE,
         || place as *const () as usize,
         &PLACE_ORIGINAL,
+    ),
+    Edit::call(
+        0x0002_8D5B,
+        MODEL_INDEX,
+        || model_index as *const () as usize,
+        &MODEL_INDEX_ORIGINAL,
+    ),
+    Edit::hook(
+        0x004E_0CDC,
+        RESET,
+        || reset as *const () as usize,
+        &RESET_ORIGINAL,
     ),
     paint::EDIT,
 ];
@@ -253,17 +272,47 @@ pub(super) unsafe fn skin(slot: usize, player: Ptr) -> i32 {
     }
 }
 
+unsafe fn model_of(base: usize, look: &Look) -> Ptr {
+    type Load = unsafe extern "thiscall" fn(Ptr, Text, bool) -> Ptr;
+    unsafe {
+        let engine = *((base + ENGINE) as *const Ptr);
+        let load: Load = std::mem::transmute(method(engine, LOAD_MODEL));
+        load(engine, look.model.as_ptr(), false)
+    }
+}
+
+unsafe extern "thiscall" fn model_index(entity: Ptr) -> i32 {
+    type Index = unsafe extern "thiscall" fn(Ptr) -> i32;
+    let address = MODEL_INDEX_ORIGINAL.load(Ordering::Acquire);
+    unsafe {
+        let unchanged = worn_by(entity).is_some_and(|look| {
+            let model = model_of(address - MODEL_INDEX, look);
+            !model.is_null() && *entity.byte_add(MODEL).cast::<Ptr>() == model
+        });
+        let kept = if unchanged { entity as usize } else { 0 };
+        UNCHANGED.store(kept, Ordering::Release);
+        let original: Index = std::mem::transmute(address);
+        original(entity)
+    }
+}
+
+unsafe extern "thiscall" fn reset(player: Ptr) {
+    type Reset = unsafe extern "thiscall" fn(Ptr);
+    if UNCHANGED.swap(0, Ordering::AcqRel) == player as usize {
+        return;
+    }
+    let original: Reset = unsafe { std::mem::transmute(RESET_ORIGINAL.load(Ordering::Acquire)) };
+    unsafe { original(player) };
+}
+
 unsafe extern "thiscall" fn validate(player: Ptr) {
     type Validate = unsafe extern "thiscall" fn(Ptr);
-    type Load = unsafe extern "thiscall" fn(Ptr, Text, bool) -> Ptr;
     type SetModel = unsafe extern "thiscall" fn(Ptr, Ptr);
     let address = VALIDATE_ORIGINAL.load(Ordering::Acquire);
     let base = address - VALIDATE;
     unsafe {
         if let Some(look) = worn_by(player) {
-            let engine = *((base + ENGINE) as *const Ptr);
-            let load: Load = std::mem::transmute(method(engine, LOAD_MODEL));
-            let model = load(engine, look.model.as_ptr(), false);
+            let model = model_of(base, look);
             if !model.is_null() {
                 let set: SetModel = std::mem::transmute(base + SET_MODEL);
                 set(player, model);

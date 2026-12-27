@@ -1,6 +1,6 @@
 use super::{Edit, aboard, button};
 use crate::patch::player;
-use crate::{Ptr, Text, console::log};
+use crate::{Ptr, Text, console::log, session};
 use std::ffi::CStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -53,6 +53,9 @@ const DOOR_LOCKED: usize = 0x410;
 const USE_TOGGLE: i32 = 3;
 const USE_SLOT: usize = 0x194;
 const BUTTON_LOCKED: usize = 0x414;
+const FIRE_OUTPUT: usize = 0x000E_9B50;
+const FIRST_OUTPUT: usize = 0x510;
+const SECOND_OUTPUT: usize = 0x540;
 const GLOBAL_INDEX: usize = 0x0015_8530;
 const GLOBAL_ADD: usize = 0x0015_8A10;
 const GLOBAL_SET: usize = 0x0015_8420;
@@ -61,6 +64,10 @@ const GLOBAL_GET: usize = 0x0015_85C0;
 static INFRA_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static BASE_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 
+static FIRST_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+static SECOND_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+
+type Fire = unsafe extern "thiscall" fn(Ptr, Ptr, Ptr, f32);
 type Use = unsafe extern "thiscall" fn(Ptr, Ptr, Ptr, i32, f32);
 
 pub(super) const EDITS: &[Edit] = &[
@@ -76,7 +83,39 @@ pub(super) const EDITS: &[Edit] = &[
         || use_base as *const () as usize,
         &BASE_ORIGINAL,
     ),
+    Edit::call(
+        0x0028_D0B9,
+        FIRE_OUTPUT,
+        || fire_first as *const () as usize,
+        &FIRST_ORIGINAL,
+    ),
+    Edit::call(
+        0x0028_D0CF,
+        FIRE_OUTPUT,
+        || fire_second as *const () as usize,
+        &SECOND_ORIGINAL,
+    ),
 ];
+
+fn source(output: Ptr, offset: usize, caller: Ptr, coop: bool) -> Ptr {
+    if coop {
+        output.wrapping_byte_sub(offset)
+    } else {
+        caller
+    }
+}
+
+unsafe extern "thiscall" fn fire_first(output: Ptr, user: Ptr, caller: Ptr, delay: f32) {
+    let original: Fire = unsafe { std::mem::transmute(FIRST_ORIGINAL.load(Ordering::Acquire)) };
+    let from = source(output, FIRST_OUTPUT, caller, session::coop_active());
+    unsafe { original(output, user, from, delay) };
+}
+
+unsafe extern "thiscall" fn fire_second(output: Ptr, user: Ptr, caller: Ptr, delay: f32) {
+    let original: Fire = unsafe { std::mem::transmute(SECOND_ORIGINAL.load(Ordering::Acquire)) };
+    let from = source(output, SECOND_OUTPUT, caller, session::coop_active());
+    unsafe { original(output, user, from, delay) };
+}
 
 fn same(a: &CStr, b: &CStr) -> bool {
     a.to_bytes().eq_ignore_ascii_case(b.to_bytes())
@@ -198,6 +237,17 @@ mod tests {
     use super::*;
     const HOST: usize = 1;
     const GUEST: usize = 4;
+
+    #[test]
+    fn a_button_that_removes_itself_spares_the_player() {
+        let button = 0x1000 as Ptr;
+        let user = 0x9000 as Ptr;
+        for offset in [FIRST_OUTPUT, SECOND_OUTPUT] {
+            let output = button.wrapping_byte_add(offset);
+            assert_eq!(source(output, offset, user, true), button);
+            assert_eq!(source(output, offset, user, false), user);
+        }
+    }
 
     #[test]
     fn only_the_owner_cuts_while_present() {
